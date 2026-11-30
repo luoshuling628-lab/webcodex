@@ -137,8 +137,8 @@ class CloseoutFenceSmoke(Acceptance):
               "refuse to touch a managed worktree outside the disposable fixture")
         child_unique = child_root / "unique-child-content.txt"
         child_ignored = child_root / "fixture-only.cache"
-        child_unique.write_text("NEVER_DELETE_CHILD_UNTRACKED\\n", encoding="utf-8")
-        child_ignored.write_text("NEVER_DELETE_CHILD_IGNORED\\n", encoding="utf-8")
+        child_unique.write_text("NEVER_DELETE_CHILD_UNTRACKED\n", encoding="utf-8")
+        child_ignored.write_text("NEVER_DELETE_CHILD_IGNORED\n", encoding="utf-8")
         check("unique-child-content.txt" in
               self.git(child_root, "status", "--porcelain=v1", "--untracked-files=all"),
               "untracked child sentinel is not visible to Git")
@@ -149,15 +149,15 @@ class CloseoutFenceSmoke(Acceptance):
         def assert_child_preserved(stage: str) -> None:
             check(child_root.is_dir(), f"{stage}: managed child was removed")
             check(child_unique.read_text(encoding="utf-8") ==
-                  "NEVER_DELETE_CHILD_UNTRACKED\\n",
+                  "NEVER_DELETE_CHILD_UNTRACKED\n",
                   f"{stage}: untracked child content changed")
             check(child_ignored.read_text(encoding="utf-8") ==
-                  "NEVER_DELETE_CHILD_IGNORED\\n",
+                  "NEVER_DELETE_CHILD_IGNORED\n",
                   f"{stage}: ignored child content changed")
             check(self.git(self.project_dir, "worktree", "list", "--porcelain") == after,
                   f"{stage}: Git managed worktree registration changed")
 
-        sentinel.write_text("NEVER_DELETE_UNIQUE_CONTENT\\n", encoding="utf-8")
+        sentinel.write_text("NEVER_DELETE_UNIQUE_CONTENT\n", encoding="utf-8")
         child_closed = tool("close_session", {"session_id": child_session})
         check(child_closed.get("lifecycle") == "closed",
               "managed child Session did not durably close")
@@ -204,7 +204,7 @@ class CloseoutFenceSmoke(Acceptance):
         stop(self.runner)
         self.runner = self.launch("webcodex-runner", ["--config", str(self.root / "runner.toml")], self.env)
         self.wait_ready(self.project, self.owner)
-        check(sentinel.read_text(encoding="utf-8") == "NEVER_DELETE_UNIQUE_CONTENT\\n",
+        check(sentinel.read_text(encoding="utf-8") == "NEVER_DELETE_UNIQUE_CONTENT\n",
               "Runner restart altered unique data")
         assert_child_preserved("independent Runner restart")
         observed = self.post(endpoint, payload, self.bootstrap)
