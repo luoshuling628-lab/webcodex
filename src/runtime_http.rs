@@ -619,48 +619,41 @@ pub async fn host_execution_receipt_read(req: &mut Request, depot: &mut Depot, r
         ));
         return;
     }
-    let Some(reference) = req.query::<String>("ref") else {
+    let reference = req.query::<String>("ref");
+    let run_id = req.query::<String>("run_id");
+    let prompt_sha256 = req.query::<String>("prompt_sha256");
+    // Exactly one read selector; never permit ambiguous or partial queries.
+    if (reference.is_some() && (run_id.is_some() || prompt_sha256.is_some()))
+        || (reference.is_none() && (run_id.is_none() || prompt_sha256.is_none()))
+    {
         res.status_code(StatusCode::BAD_REQUEST);
         res.render(json_error(
             StatusCode::BAD_REQUEST,
-            "Receipt reference required",
-        ));
-        return;
-    };
-    let Some(directory) = std::env::var_os("WEBCODEX_HOST_PROOF_PRIVATE_DIR") else {
-        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
-        res.render(json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Trusted Host receipt issuer is not configured",
-        ));
-        return;
-    };
-    let directory = std::path::PathBuf::from(directory);
-    if !directory.is_absolute() {
-        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
-        res.render(json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Trusted Host private receipt path is invalid",
+            "Provide either ref or both run_id and prompt_sha256",
         ));
         return;
     }
-    let key = std::env::var("WEBCODEX_HOST_PROOF_HMAC_B64")
-        .ok()
-        .and_then(|raw| {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD.decode(raw).ok()
-        })
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
-    let Some(key) = key else {
-        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
-        res.render(json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Trusted Host proof signer is not configured",
-        ));
-        return;
+    // Same locked Server Owner for issuance and independent lookup.
+    // No client claim body or key path can be provided to this route.
+    let store = match crate::tool_runtime::host_proof::HostProofLedger::from_server_environment() {
+        Ok(store) => store,
+        Err(_) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Trusted Host proof signer is not configured",
+            ));
+            return;
+        }
     };
-    let store = crate::tool_runtime::host_proof::HostProofLedger::new(directory, key);
-    match store.read(&reference) {
+    let verified = match reference {
+        Some(reference) => store.read(&reference),
+        None => store.read_acp_by_run_and_prompt(
+            run_id.as_deref().unwrap_or_default(),
+            prompt_sha256.as_deref().unwrap_or_default(),
+        ),
+    };
+    match verified {
         Ok(Some(receipt)) => {
             res.status_code(StatusCode::OK);
             res.render(Json(receipt));
