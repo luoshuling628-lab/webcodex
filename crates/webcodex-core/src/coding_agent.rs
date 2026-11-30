@@ -705,7 +705,9 @@ pub fn validate_response_for_request(
             if let Some(boundary) = &observation.model_boundary {
                 let digest_valid = |digest: &str| {
                     digest.len() == 64
-                        && digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                        && digest
+                            .bytes()
+                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
                 };
                 if observation.run.state != CodingAgentRunState::Completed
                     || observation.run.execution_state != CodingAgentExecutionState::Completed
