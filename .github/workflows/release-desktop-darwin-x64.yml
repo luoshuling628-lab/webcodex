@@ -21,6 +21,9 @@ concurrency:
 
 jobs:
   resolve:
+    # macOS publication is disabled repository-wide. Leave the trigger and
+    # downstream graph inert so no old signing/publishing action can run.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
