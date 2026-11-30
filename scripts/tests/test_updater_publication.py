@@ -124,7 +124,7 @@ class UpdaterPublicationTests(unittest.TestCase):
     def test_corrupt_bytes_or_npm_disagreement_fails(self):
         with self.assertRaises(verifier.VerificationError):
             self.verify(self.raw + b" ")
-        self.manifest["installers"]["darwin-arm64-pkg"]["sha256"] = "0" * 64
+        self.manifest["installers"]["win32-arm64-exe"]["sha256"] = "0" * 64
         with self.assertRaises(verifier.VerificationError):
             self.verify()
 
