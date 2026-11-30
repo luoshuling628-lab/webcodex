@@ -259,10 +259,18 @@ impl CodingAgentServerState {
         authorized_prompt: &str,
     ) -> Result<(), String> {
         let digest = Sha256::digest(authorized_prompt.as_bytes())
-            .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let mut runs = self.runs.lock().await;
-        let binding = runs.get_mut(run_id).ok_or("coding-agent binding not found")?;
-        if binding.expected_prompt_sha256.as_ref().is_some_and(|old| old != &digest) {
+        let binding = runs
+            .get_mut(run_id)
+            .ok_or("coding-agent binding not found")?;
+        if binding
+            .expected_prompt_sha256
+            .as_ref()
+            .is_some_and(|old| old != &digest)
+        {
             return Err("coding-agent authorized prompt digest changed".into());
         }
         binding.expected_prompt_sha256 = Some(digest);
@@ -686,7 +694,8 @@ impl ToolRuntime {
                     run_id: prepared.run_id,
                 });
             }
-            if self.coding_agent_runs
+            if self
+                .coding_agent_runs
                 .pin_authorized_prompt_hash(&prepared.run_id, &prepared.instruction)
                 .await
                 .is_err()
@@ -792,7 +801,8 @@ impl ToolRuntime {
                         })
                     }
                 };
-                if let Err(message) = self.coding_agent_runs
+                if let Err(message) = self
+                    .coding_agent_runs
                     .pin_authorized_prompt_hash(&prepared.run_id, &prepared.instruction)
                     .await
                 {
@@ -1076,11 +1086,11 @@ impl ToolRuntime {
                 if let Some(wire) = observation.model_boundary.as_ref() {
                     let server_bound = self.coding_agent_runs.get(&run_id).await;
                     let origin_matches = server_bound.as_ref().is_some_and(|bound| {
-                        bound.expected_prompt_sha256.as_deref()
-                            == Some(wire.prompt_sha256.as_str())
+                        bound.expected_prompt_sha256.as_deref() == Some(wire.prompt_sha256.as_str())
                             && bound.runner_instance_id == client.runner_instance_id
                             && bound.snapshot.state == CodingAgentRunState::Completed
-                            && bound.snapshot.execution_state == CodingAgentExecutionState::Completed
+                            && bound.snapshot.execution_state
+                                == CodingAgentExecutionState::Completed
                     });
                     if !origin_matches {
                         tracing::warn!(
@@ -2576,21 +2586,32 @@ mod tests {
         let run =
             test_server_binding(run_id.to_string(), CodingAgentRunState::Running, now).snapshot;
         state.bind(&client, run, None).await.unwrap();
-        state.pin_authorized_prompt_hash(run_id, "exact prompt provided by Server")
-            .await.unwrap();
+        state
+            .pin_authorized_prompt_hash(run_id, "exact prompt provided by Server")
+            .await
+            .unwrap();
         let expected = Sha256::digest(b"exact prompt provided by Server")
-            .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         assert_eq!(
             state.get(run_id).await.unwrap().expected_prompt_sha256,
             Some(expected)
         );
-        assert!(state.pin_authorized_prompt_hash(run_id, "malicious changed prompt")
-            .await.is_err());
+        assert!(state
+            .pin_authorized_prompt_hash(run_id, "malicious changed prompt")
+            .await
+            .is_err());
         // A later Runner binding must not delete Server-owned provenance.
         let later =
             test_server_binding(run_id.to_string(), CodingAgentRunState::Running, now).snapshot;
         state.bind(&client, later, None).await.unwrap();
-        assert!(state.get(run_id).await.unwrap().expected_prompt_sha256.is_some());
+        assert!(state
+            .get(run_id)
+            .await
+            .unwrap()
+            .expected_prompt_sha256
+            .is_some());
     }
 
     #[tokio::test]
