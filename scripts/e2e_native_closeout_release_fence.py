@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from urllib.error import HTTPError
+from urllib.request import Request
 
 from e2e_local_agent_execution import Acceptance
 from e2e_session_continuity_ws import check
@@ -92,9 +94,24 @@ class CloseoutFenceSmoke(Acceptance):
         payload = {"project": self.project, "expected_revision": "sha256:" + "a" * 64}
         endpoint = "/api/admin/projects/native-closeout-admission"
         # A non-admin must not acquire a delete capability.
-        rejected = self.post(endpoint, payload, self.owner)
-        check(rejected.get("status") == 403 and "error" in rejected,
-              "ordinary Project credential bypassed admin-only admission")
+        # The generic fixture post() decodes only JSON and discards HTTP
+        # status. Verify the real wire status here, so a 404 (stale binary)
+        # cannot masquerade as the expected 403 authorization rejection.
+        request = Request(self.url + endpoint, json.dumps(payload).encode(),
+                          method="POST", headers={
+                              "Authorization": "Bearer " + self.owner,
+                              "Content-Type": "application/json",
+                              "Accept": "application/json, text/event-stream",
+                          })
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                rejected_status = response.status
+                rejected = json.loads(response.read(2 * 1024 * 1024))
+        except HTTPError as error:
+            rejected_status = error.code
+            rejected = json.loads(error.read(2 * 1024 * 1024))
+        check(rejected_status == 403 and "error" in rejected,
+              f"non-admin admission must return HTTP 403, got {rejected_status}")
         observed = self.post(endpoint, payload, self.bootstrap)
         check(observed.get("delete_authorized") is not True,
               "read-only admission advertised destructive authority")
