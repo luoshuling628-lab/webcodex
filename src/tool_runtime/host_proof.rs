@@ -228,6 +228,42 @@ impl HostProofLedger {
         Self { private_dir, key }
     }
 
+    /// The receipt ledger belongs only to the trusted Server process.
+    /// Reject a symlinked directory, and on Unix make it owner-private
+    /// before signing or returning claims. Windows ACL remains a separate
+    /// deployment prerequisite, not a claim inferred from this guard.
+    fn ensure_private_dir(&self, create: bool) -> Result<bool, String> {
+        if create {
+            fs::create_dir_all(&self.private_dir)
+                .map_err(|_| "HOST_PROOF_DIR_NOT_AVAILABLE")?;
+        }
+        let metadata = match fs::symlink_metadata(&self.private_dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(false),
+            Err(_) => return Err("HOST_PROOF_PRIVATE_DIR_UNAVAILABLE".into()),
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err("HOST_PROOF_PRIVATE_DIR_NOT_TRUSTED".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(&self.private_dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|_| "HOST_PROOF_PRIVATE_DIR_UNPROTECTED")?;
+            }
+            let actual = fs::symlink_metadata(&self.private_dir)
+                .map_err(|_| "HOST_PROOF_PRIVATE_DIR_UNPROTECTED")?;
+            if actual.file_type().is_symlink()
+                || !actual.is_dir()
+                || actual.permissions().mode() & 0o077 != 0
+            {
+                return Err("HOST_PROOF_PRIVATE_DIR_UNPROTECTED".into());
+            }
+        }
+        Ok(true)
+    }
+
     fn path_for(&self, reference: &str) -> Result<PathBuf, String> {
         if !receipt_ref_safe(reference) {
             return Err("HOST_PROOF_RECEIPT_REF_INVALID".into());
@@ -237,6 +273,9 @@ impl HostProofLedger {
 
     pub(crate) fn read(&self, reference: &str) -> Result<Option<Value>, String> {
         let path = self.path_for(reference)?;
+        if !self.ensure_private_dir(false)? {
+            return Ok(None);
+        }
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -360,7 +399,7 @@ impl HostProofLedger {
         }
         // This directory MUST be provisioned with Host-only ACLs by the
         // deployment owner. No Runner-writable or Project root is acceptable.
-        fs::create_dir_all(&self.private_dir).map_err(|_| "HOST_PROOF_DIR_NOT_AVAILABLE")?;
+        self.ensure_private_dir(true)?;
         let path = self.path_for(&reference)?;
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -526,7 +565,7 @@ impl HostProofLedger {
         if bytes.len() > MAX_RECEIPT_BYTES {
             return Err("HOST_ACP_RECEIPT_OVERSIZE".into());
         }
-        fs::create_dir_all(&self.private_dir).map_err(|_| "HOST_ACP_PRIVATE_DIR_UNAVAILABLE")?;
+        self.ensure_private_dir(true)?;
         let path = self.path_for(&reference)?;
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
