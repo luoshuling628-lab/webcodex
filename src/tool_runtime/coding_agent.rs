@@ -2828,6 +2828,10 @@ mod tests {
             out["complete_model_text_source"],
             "ACP_RAW_WIRE_VERIFIED_BY_HOST"
         );
+        let schema = webcodex_tool_contracts::output_schema_for_tool("observe_coding_agent");
+        let envelope = serde_json::json!({"success": true, "output": out});
+        webcodex_tool_contracts::test_support::validate_schema_instance(&envelope, &schema)
+            .expect("complete ACP terminal text must match the public observe schema");
     }
 
     #[test]
