@@ -81,5 +81,49 @@ class AggregateCancellationTests(unittest.TestCase):
                         self.assertNotEqual(self.run_gate(name, {f"NEEDS_{lane}": "false", f"{lane}_RESULT": result}).returncode, 0)
 
 
+    def test_repo_wide_macos_execution_is_disabled_without_weakening_windows_linux(self) -> None:
+        from scripts import collect_release_bundle, prepare_release_metadata
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        extended = (ROOT / ".github/workflows/extended-native.yml").read_text(encoding="utf-8")
+        release = (ROOT / ".github/workflows/release-build.yml").read_text(encoding="utf-8")
+        standalone = (ROOT / ".github/workflows/release-desktop-darwin-x64.yml").read_text(encoding="utf-8")
+        tunnel = (ROOT / ".github/workflows/tunnel-build.yml").read_text(encoding="utf-8")
+
+        for name in ("test-macos-core", "test-macos-desktop"):
+            with self.subTest(name=name):
+                self.assertIn("if: ${{ false }}", job(workflow, name))
+        macos = job(workflow, "test-macos")
+        self.assertIn("NEEDS_CORE: 'false'", macos)
+        self.assertIn("NEEDS_DESKTOP: 'false'", macos)
+        self.assertEqual(self.run_gate("test-macos", {}).returncode, 0)
+        for unexpected in ("success", "cancelled", "abandoned", "failure", ""):
+            self.assertNotEqual(self.run_gate("test-macos", {
+                "CORE_RESULT": unexpected,
+            }).returncode, 0)
+
+        self.assertIn("if: ${{ false }}", job(extended, "macos-intel"))
+        self.assertIn('test "$MACOS_INTEL_RESULT" = skipped', job(extended, "summary"))
+        self.assertIn("if: ${{ false }}", job(release, "macos"))
+        self.assertNotIn("platform: darwin-", job(release, "unified-native"))
+        self.assertNotIn("needs.macos.result", job(release, "assemble"))
+        self.assertNotIn("darwin-", job(release, "assemble"))
+        self.assertIn("if: ${{ false }}", job(standalone, "resolve"))
+        self.assertNotIn("runner: macos-", job(tunnel, "tunnel"))
+        self.assertTrue(all("darwin" not in p
+                            for p in collect_release_bundle.PLATFORMS))
+        self.assertTrue(all("darwin" not in p
+                            for p in prepare_release_metadata.RUNTIME_PLATFORMS))
+        # Native aggregate and Windows/Linux jobs remain mandatory.
+        self.assertIn("MACOS_RESULT: ${{ needs.test-macos.result }}",
+                      job(workflow, "test-native"))
+        self.assertIn("WINDOWS_RESULT: ${{ needs.test-windows.result }}",
+                      job(workflow, "test-native"))
+        self.assertIn("needs.changes.outputs.needs_windows_runner == 'true'",
+                      job(workflow, "test-windows-runner"))
+        self.assertIn("  linux-arm64:", extended)
+        self.assertIn("  windows-arm64:", extended)
+
+
+
 if __name__ == "__main__":
     unittest.main()
