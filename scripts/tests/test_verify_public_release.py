@@ -118,7 +118,8 @@ class ManifestTests(unittest.TestCase):
         filenames += [verifier.canonical_source_manifest_name(version, platform) for platform in verifier.PLATFORMS]
         filenames.append("manifest.json")
         text = "\n".join(f"{'a' * 64}  {name}" for name in filenames) + "\n"
-        self.assertEqual(len(verifier.parse_sha256sums(text, version, unified_installers=True)), 21)
+        self.assertEqual(len(verifier.parse_sha256sums(text, version, unified_installers=True)),
+                         len(verifier.PLATFORMS) * 2 + len(verifier.INSTALLER_TARGETS) + 1)
         with self.assertRaises(verifier.VerificationError):
             verifier.parse_sha256sums(text, version)
 
@@ -346,6 +347,7 @@ class DesktopReleaseTests(unittest.TestCase):
         checksum_name = verifier.canonical_desktop_checksum_name(version, "darwin-x64")
         self.assertNotIn(intel_name, validated)
 
+        # New Linux/Windows-only releases must reject unsolicited Mac payloads.
         release["assets"].extend(
             [
                 {
@@ -360,14 +362,8 @@ class DesktopReleaseTests(unittest.TestCase):
                 },
             ]
         )
-        validated = verifier.validate_github_assets(release, version)
-        self.assertIn(intel_name, validated)
-        self.assertIn(checksum_name, validated)
-
-        release["assets"] = [asset for asset in release["assets"] if asset["name"] != checksum_name]
-        validated = verifier.validate_github_assets(release, version)
-        self.assertIn(intel_name, validated)
-        self.assertNotIn(checksum_name, validated)
+        with self.assertRaises(verifier.VerificationError):
+            verifier.validate_github_assets(release, version)
 
     def test_0_4_0_missing_darwin_arm64_is_rejected(self) -> None:
         present = tuple(platform for platform in verifier.LEGACY_DESKTOP_PLATFORMS if platform != "darwin-arm64")
@@ -394,10 +390,10 @@ class DesktopReleaseTests(unittest.TestCase):
 
     def test_sha256sums_uses_versioned_desktop_platform_contract(self) -> None:
         for version, desktop_platforms, expected_count in (
-            ("0.4.0", verifier.LEGACY_DESKTOP_PLATFORMS, 9),
-            ("0.4.1", verifier.LEGACY_DESKTOP_PLATFORMS, 9),
-            ("0.4.2", verifier.DESKTOP_PLATFORMS, 10),
-            ("0.4.3", verifier.PRIMARY_DESKTOP_PLATFORMS, 9),
+            ("0.4.0", verifier.LEGACY_DESKTOP_PLATFORMS, 7),
+            ("0.4.1", verifier.LEGACY_DESKTOP_PLATFORMS, 7),
+            ("0.4.2", verifier.DESKTOP_PLATFORMS, 8),
+            ("0.4.3", verifier.PRIMARY_DESKTOP_PLATFORMS, 6),
         ):
             archive_lines = [
                 f"{'a' * 64}  {verifier.canonical_archive_name(version, platform)}"
