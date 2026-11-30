@@ -2797,11 +2797,14 @@ mod tests {
         let tokens = CodingAgentServerState::default();
         let binding = test_server_binding(
             "wc_agent_run_model_full_terminal_123".to_string(),
-            CodingAgentRunState::Completed, 1,
+            CodingAgentRunState::Completed,
+            1,
         );
         let complete_text = r#"{"s04":"HUMAN_SELECTION_PENDING","saved":false}"#;
         let sha256 = Sha256::digest(complete_text.as_bytes())
-            .iter().map(|b| format!("{b:02x}")).collect::<String>();
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         let observation = CodingAgentObserveResult {
             run: binding.snapshot,
             events: Vec::new(),
@@ -2821,7 +2824,10 @@ mod tests {
         assert_eq!(out["first_retained_sequence"], 138);
         assert_eq!(out["complete_model_text"], complete_text);
         assert_eq!(out["complete_model_text_sha256"], sha256);
-        assert_eq!(out["complete_model_text_source"], "ACP_RAW_WIRE_VERIFIED_BY_HOST");
+        assert_eq!(
+            out["complete_model_text_source"],
+            "ACP_RAW_WIRE_VERIFIED_BY_HOST"
+        );
     }
 
     #[test]
