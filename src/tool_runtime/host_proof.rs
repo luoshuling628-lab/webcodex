@@ -677,6 +677,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn private_ledger_restricts_directory_and_rejects_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let base = std::env::temp_dir().join(format!(
+            "webcodex-unsafe-proof-dir-{}", Uuid::new_v4()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let shared = base.join("private");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let ledger = HostProofLedger::new(shared.clone(), [9_u8; 32]);
+        assert!(ledger.ensure_private_dir(true).unwrap());
+        let mode = fs::metadata(&shared).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+        let alias = base.join("alias");
+        symlink(&shared, &alias).unwrap();
+        let untrusted = HostProofLedger::new(alias, [9_u8; 32]);
+        assert_eq!(
+            untrusted.ensure_private_dir(false).unwrap_err(),
+            "HOST_PROOF_PRIVATE_DIR_NOT_TRUSTED"
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn hmac_contract_matches_python_canonical_unicode_json() {
         let claim = json!({"z": 11, "b": "XYZ", "alpha": "中文", "active": false});
         let canonical = canonical_claim(&claim).unwrap();
