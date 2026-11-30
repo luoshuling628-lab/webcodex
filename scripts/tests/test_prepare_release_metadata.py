@@ -77,8 +77,8 @@ class PrepareReleaseMetadataInstallerTests(unittest.TestCase):
         self.assertTrue(all(metadata.installer_filename("0.3.0", target) in sums for target in metadata.INSTALLER_TARGETS))
         self.assertTrue(all(manifest["installers"][target]["source_manifest_sha256"] for target in metadata.INSTALLER_TARGETS))
         self.assertEqual(manifest["installers"]["linux-x64-deb"]["source_manifest_sha256"], manifest["installers"]["linux-x64-rpm"]["source_manifest_sha256"])
-        self.assertEqual(len(manifest["installers"]), 8)
-        self.assertEqual(len(manifest["artifacts"]), 6)
+        self.assertEqual(len(manifest["installers"]), 6)
+        self.assertEqual(len(manifest["artifacts"]), 4)
 
     def test_guarded_raw_cli_contract_requires_same_source_outer_provenance_and_preserves_old_entries(self):
         self.write_installers()
@@ -124,7 +124,7 @@ class PrepareReleaseMetadataInstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.output / "manifest.json").read_text())
         self.assertNotIn("installers", manifest)
-        self.assertEqual(len(manifest["artifacts"]), 6)
+        self.assertEqual(len(manifest["artifacts"]), 4)
         sums = (self.output / "SHA256SUMS").read_text()
         self.assertNotIn("webcodex-unified-", sums)
         self.assertNotIn("webcodex-source-", sums)
