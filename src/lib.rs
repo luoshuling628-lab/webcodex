@@ -498,6 +498,12 @@ explicitly allow remote shared-key auth."
             Router::with_path(route_metadata::api_path(RouteId::RuntimeUpgradeMaintenance))
                 .post(upgrade_http::maintenance),
         )
+        // Host-only immutable evidence readback. This route NEVER signs from
+        // caller input and is separately guarded by admin authority.
+        .push(
+            Router::with_path(route_metadata::api_path(RouteId::HostExecutionReceiptRead))
+                .get(runtime_http::host_execution_receipt_read),
+        )
         // Phase 2e-3: first-party OAuth client management API. Behind
         // AuthMiddleware; route policy is FirstPartyOnly so OAuth2 access
         // tokens are rejected even with account:manage.
