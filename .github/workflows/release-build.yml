@@ -1331,14 +1331,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      MACOS_SIGNING_MODE: ${{ vars.MACOS_SIGNING_MODE || 'self-signed' }}
       VERSION: ${{ needs.prepare.outputs.version }}
       SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
       WEBCODEX_BUILT_AT: ${{ needs.prepare.outputs.built_at }}
       BUILD_KIND: ${{ needs.prepare.outputs.build_kind }}
       ARCHIVE_STEM: ${{ needs.prepare.outputs.archive_stem }}
       INPUT_TAG: ${{ inputs.tag }}
-      DESKTOP_DARWIN_X64_SUPPLEMENTAL: ${{ needs.prepare.outputs.desktop_darwin_x64_supplemental }}
       INCLUDE_UNIFIED_INSTALLERS: ${{ inputs.include_unified_installers }}
       INCLUDE_RUNTIME_INSTALLERS: ${{ inputs.include_runtime_installers }}
     steps:
@@ -1461,54 +1459,11 @@ jobs:
               (cd candidate-input && sha256sum -c "$installer.sha256")
             done
           fi
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          import re
-          from pathlib import Path
-
-          root = Path("candidate-input")
-          build_kind = os.environ["BUILD_KIND"]
-          if build_kind not in {"release", "verification"}:
-              raise SystemExit("unknown macOS Desktop build kind")
-          expected_signing = os.environ.get("MACOS_SIGNING_MODE", "self-signed") if build_kind == "release" else "adhoc"
-          if expected_signing not in ({"self-signed", "developer-id"} if build_kind == "release" else {"adhoc"}):
-              raise SystemExit("public release requires persistent signing identity")
-          expected_notarized = expected_signing == "developer-id"
-          pairs = [("darwin-arm64", os.environ["DESKTOP_DARWIN_ARM64_FILENAME"])]
-          if os.environ["DESKTOP_DARWIN_X64_SUPPLEMENTAL"] != "true":
-              pairs.insert(0, ("darwin-x64", os.environ["DESKTOP_DARWIN_X64_FILENAME"]))
-          for platform, filename in pairs:
-              evidence_path = root / f"{filename}.evidence.json"
-              evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
-              if set(evidence) != {"schema_version", "platform", "signing_mode", "notarized", "dmg_sha256", "runtime"}:
-                  raise SystemExit(f"unexpected native macOS Desktop evidence schema: {platform}")
-              if evidence["schema_version"] != 1 or evidence["platform"] != platform:
-                  raise SystemExit(f"native macOS Desktop evidence platform mismatch: {platform}")
-              if evidence["signing_mode"] != expected_signing or evidence["notarized"] is not expected_notarized:
-                  raise SystemExit(f"native macOS Desktop signing evidence mismatch: {platform}")
-              actual = hashlib.sha256((root / filename).read_bytes()).hexdigest()
-              if evidence["dmg_sha256"] != actual:
-                  raise SystemExit(f"native macOS Desktop DMG evidence digest mismatch: {platform}")
-              runtime = evidence.get("runtime")
-              if not isinstance(runtime, dict) or set(runtime) != {"webcodex", "webcodex-server", "webcodex-runner"}:
-                  raise SystemExit(f"native macOS Desktop runtime evidence set mismatch: {platform}")
-              for name, item in runtime.items():
-                  if not isinstance(item, dict) or set(item) != {"runtime_input_sha256", "bundled_signed_sha256"}:
-                      raise SystemExit(f"malformed native macOS runtime evidence: {platform}/{name}")
-                  if not all(isinstance(item[key], str) and re.fullmatch(r"[0-9a-f]{64}", item[key]) for key in item):
-                      raise SystemExit(f"invalid native macOS runtime evidence digest: {platform}/{name}")
-          PY
 
           mkdir release-bundle
           for platform in "${platforms[@]}"; do
             cp "candidate-input/$ARCHIVE_STEM-$platform.tar.gz" release-bundle/
           done
-          if [ "$DESKTOP_DARWIN_X64_SUPPLEMENTAL" != true ]; then
-            cp "candidate-input/$desktop_darwin_x64" release-bundle/
-          fi
-          cp "candidate-input/$desktop_darwin_arm64" release-bundle/
           cp "candidate-input/$desktop_win32_x64" release-bundle/
           cp "candidate-input/$desktop_win32_arm64" release-bundle/
           if [ "${INCLUDE_RUNTIME_INSTALLERS:-false}" = true ]; then
@@ -1561,8 +1516,6 @@ jobs:
                   "webcodex-unified-v$VERSION-linux-x64.rpm" \
                   "webcodex-unified-v$VERSION-linux-arm64.deb" \
                   "webcodex-unified-v$VERSION-linux-arm64.rpm" \
-                  "webcodex-unified-v$VERSION-darwin-x64.pkg" \
-                  "webcodex-unified-v$VERSION-darwin-arm64.pkg" \
                   "webcodex-unified-v$VERSION-win32-x64.exe" \
                   "webcodex-unified-v$VERSION-win32-arm64.exe"; do
                   cat "candidate-input/$filename.sha256"
@@ -1571,10 +1524,6 @@ jobs:
                   cat "candidate-input/webcodex-source-v$VERSION-$platform.json.sha256"
                 done
               fi
-              if [ "$DESKTOP_DARWIN_X64_SUPPLEMENTAL" != true ]; then
-                cat "candidate-input/$desktop_darwin_x64.sha256"
-              fi
-              cat "candidate-input/$desktop_darwin_arm64.sha256"
               cat "candidate-input/$desktop_win32_x64.sha256"
               cat "candidate-input/$desktop_win32_arm64.sha256"
             } > release-bundle/SHA256SUMS
@@ -1587,7 +1536,7 @@ jobs:
           import re
           from pathlib import Path
 
-          platforms = ("linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "win32-x64", "win32-arm64")
+          platforms = ("linux-x64", "linux-arm64", "win32-x64", "win32-arm64")
           stem = os.environ["ARCHIVE_STEM"]
           source = Path("candidate-input")
           artifacts = {}
@@ -1596,12 +1545,9 @@ jobs:
               digest = hashlib.sha256((source / filename).read_bytes()).hexdigest()
               artifacts[platform] = {"filename": filename, "sha256": digest}
           desktop_files = {
-              "darwin-arm64": os.environ["DESKTOP_DARWIN_ARM64_FILENAME"],
               "win32-x64": os.environ["DESKTOP_WIN32_X64_FILENAME"],
               "win32-arm64": os.environ["DESKTOP_WIN32_ARM64_FILENAME"],
           }
-          if os.environ["DESKTOP_DARWIN_X64_SUPPLEMENTAL"] != "true":
-              desktop_files["darwin-x64"] = os.environ["DESKTOP_DARWIN_X64_FILENAME"]
           desktop_artifacts = {}
           for platform, filename in desktop_files.items():
               desktop_artifacts[platform] = {
@@ -1615,8 +1561,6 @@ jobs:
                   "linux-x64-rpm": ("linux-x64", "rpm"),
                   "linux-arm64-deb": ("linux-arm64", "deb"),
                   "linux-arm64-rpm": ("linux-arm64", "rpm"),
-                  "darwin-x64-pkg": ("darwin-x64", "pkg"),
-                  "darwin-arm64-pkg": ("darwin-arm64", "pkg"),
                   "win32-x64-exe": ("win32-x64", "exe"),
                   "win32-arm64-exe": ("win32-arm64", "exe"),
               }
@@ -1696,11 +1640,7 @@ jobs:
             echo "- workflow run: \`$GITHUB_RUN_ID\`"
             echo "- build kind: \`$BUILD_KIND\`"
             echo "- bundle artifact: \`$ARCHIVE_STEM-bundle\`"
-            if [ "$DESKTOP_DARWIN_X64_SUPPLEMENTAL" = true ]; then
-              echo "- macOS Intel Desktop: supplemental post-publication asset; the darwin-x64 runtime archive remains in this primary bundle"
-            else
-              echo "- macOS Intel Desktop: retained in the historical primary bundle contract"
-            fi
+            echo "- macOS assets: disabled repository-wide"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify complete selected bundle
