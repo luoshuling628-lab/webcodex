@@ -713,6 +713,56 @@ mod tests {
     }
 
     #[test]
+    fn signed_full_acp_text_survives_server_restart_without_expired_run() {
+        let dir = std::env::temp_dir().join(format!("webcodex-acp-durable-{}", Uuid::new_v4()));
+        let exact_text = r#"{"s04":"HUMAN_SELECTION_PENDING","saved":false}"#;
+        let observed = VerifiedAcpTransport {
+            run_id: "wc_agent_run_durable_0123456789".into(),
+            project: "agent:ruoshui-independent-canary-20261015:exact".into(),
+            provider_id: "codex".into(),
+            runner_instance_id: "runner-instance-verified-123".into(),
+            prompt_sha256: "c".repeat(64),
+            model_text_sha256: hex_digest(&Sha256::digest(exact_text.as_bytes())),
+            chunk_count: 77,
+            text_bytes: exact_text.len() as u64,
+            complete_model_text: Some(exact_text.into()),
+        };
+        let key = [14_u8; 32];
+        let ref_id = HostProofLedger::new(dir.clone(), key)
+            .issue_verified_acp_transport(&observed)
+            .unwrap();
+        // Recreate ledger as if the Server restarted and its 15-min volatile
+        // CodingAgentRun map was unavailable. Only the stable private key
+        // and immutable on-disk signed record are used.
+        let recovered = HostProofLedger::new(dir.clone(), key)
+            .read_acp_by_run_and_prompt(&observed.run_id, &observed.prompt_sha256)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered["claim"]["receipt_ref"], ref_id);
+        assert_eq!(recovered["claim"]["complete_model_text"], exact_text);
+        assert_eq!(recovered["claim"]["skill_semantic_consumption_verified"], false);
+        let mut wrong = observed.clone();
+        wrong.complete_model_text = Some("changed".into());
+        assert_eq!(
+            HostProofLedger::new(dir.clone(), key)
+                .issue_verified_acp_transport(&wrong)
+                .unwrap_err(),
+            "HOST_ACP_COMPLETE_MODEL_TEXT_MISMATCH"
+        );
+        let same_hash_no_output = VerifiedAcpTransport {
+            complete_model_text: None,
+            ..observed.clone()
+        };
+        assert_eq!(
+            HostProofLedger::new(dir.clone(), key)
+                .issue_verified_acp_transport(&same_hash_no_output)
+                .unwrap_err(),
+            "HOST_ACP_TRANSPORT_REPLAY_CONFLICT"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[cfg(unix)]
     fn private_ledger_restricts_directory_and_rejects_symlink() {
         use std::os::unix::fs::{symlink, PermissionsExt};
