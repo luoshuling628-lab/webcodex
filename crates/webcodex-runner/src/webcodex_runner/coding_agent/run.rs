@@ -403,7 +403,9 @@ impl CodingAgentManager {
         // to this volatile transport witness. The original prompt bytes are
         // Server-authorized via CodingAgentStartRequest, not model self-report.
         let prompt_sha256 = Sha256::digest(request.instruction.as_bytes())
-            .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let mut model_text_hasher = Sha256::new();
         let mut model_text_chunks = 0_u64;
         let mut model_text_bytes = 0_u64;
@@ -446,16 +448,20 @@ impl CodingAgentManager {
             match rx.recv_timeout(ACP_POLL) {
                 Ok(ReaderEvent::Message(message)) => {
                     if message.get("method").and_then(Value::as_str) == Some("session/update") {
-                        if message.pointer("/params/update/sessionUpdate")
-                            .and_then(Value::as_str) == Some("agent_message_chunk")
+                        if message
+                            .pointer("/params/update/sessionUpdate")
+                            .and_then(Value::as_str)
+                            == Some("agent_message_chunk")
                         {
                             // Explicitly bind each chunk to this exact ACP
                             // Session. Hash raw text, NOT bounded UI previews.
-                            let same_session = message.pointer("/params/sessionId")
-                                .and_then(Value::as_str) == Some(session_id.as_str());
+                            let same_session =
+                                message.pointer("/params/sessionId").and_then(Value::as_str)
+                                    == Some(session_id.as_str());
                             if !same_session {
                                 model_boundary_invalid = true;
-                            } else if let Some(raw) = message.pointer("/params/update/content/text")
+                            } else if let Some(raw) = message
+                                .pointer("/params/update/content/text")
                                 .and_then(Value::as_str)
                             {
                                 model_text_hasher.update(raw.as_bytes());
@@ -648,8 +654,11 @@ impl CodingAgentManager {
                                     && model_text_chunks > 0
                                     && model_text_bytes > 0
                                 {
-                                    let model_text_sha256 = model_text_hasher.finalize()
-                                        .iter().map(|byte| format!("{byte:02x}")).collect();
+                                    let model_text_sha256 = model_text_hasher
+                                        .finalize()
+                                        .iter()
+                                        .map(|byte| format!("{byte:02x}"))
+                                        .collect();
                                     entry.publish_model_boundary(CodingAgentModelBoundary {
                                         prompt_sha256,
                                         model_text_sha256,
@@ -657,7 +666,7 @@ impl CodingAgentManager {
                                         model_text_bytes,
                                     });
                                 }
-                            },
+                            }
                             StopReason::Cancelled => self.finish_terminal(
                                 &request.run_id,
                                 &entry,
