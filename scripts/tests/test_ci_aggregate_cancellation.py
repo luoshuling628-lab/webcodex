@@ -75,5 +75,56 @@ class AggregateCancellationTests(unittest.TestCase):
                         self.assertNotEqual(self.run_gate(name, {f"NEEDS_{lane}": "false", f"{lane}_RESULT": result}).returncode, 0)
 
 
+    def test_ruoshui_windows_only_pr_scope_preserves_normal_macos_gate(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        changes = job(workflow, "changes")
+        core = job(workflow, "test-macos-core")
+        desktop = job(workflow, "test-macos-desktop")
+        macos = job(workflow, "test-macos")
+
+        # The scope is an explicit owner-controlled Windows/WSL PR admission,
+        # never a default for pushes, merge groups, external contributors or
+        # other base branches. Full run-ci remains an intentional override.
+        scope = next(line for line in changes.splitlines()
+                     if "ruoshui_windows_only:" in line)
+        for required in (
+            "github.event_name == 'pull_request'",
+            "github.event.pull_request.user.login == github.repository_owner",
+            "github.event.pull_request.head.repo.full_name == github.repository",
+            "github.base_ref == 'ruoshui/webcodex-retirement-fence-20261113'",
+            "contains(github.event.pull_request.labels.*.name, 'ruoshui-windows-only')",
+            "!contains(github.event.pull_request.labels.*.name, 'run-ci')",
+        ):
+            self.assertIn(required, scope)
+        self.assertIn(
+            "needs.changes.outputs.ruoshui_windows_only != 'true'",
+            next(line for line in core.splitlines() if line.strip().startswith("if:")),
+        )
+        self.assertIn(
+            "needs.changes.outputs.ruoshui_windows_only != 'true'",
+            next(line for line in desktop.splitlines() if line.strip().startswith("if:")),
+        )
+        self.assertIn(
+            "needs.changes.outputs.ruoshui_windows_only != 'true'",
+            next(line for line in macos.splitlines() if "NEEDS_CORE:" in line),
+        )
+        self.assertIn(
+            "needs.changes.outputs.ruoshui_windows_only != 'true'",
+            next(line for line in macos.splitlines() if "NEEDS_DESKTOP:" in line),
+        )
+        # The same aggregate accepts exactly both intentionally skipped lanes
+        # in Windows-only mode; unadmitted or indeterminate native lanes fail.
+        self.assertEqual(self.run_gate("test-macos", {
+            "NEEDS_CORE": "false", "CORE_RESULT": "skipped",
+            "NEEDS_DESKTOP": "false", "DESKTOP_RESULT": "skipped",
+        }).returncode, 0)
+        for changed in ("abandoned", "cancelled", "failure", "success"):
+            self.assertNotEqual(self.run_gate("test-macos", {
+                "NEEDS_CORE": "false", "CORE_RESULT": changed,
+                "NEEDS_DESKTOP": "false", "DESKTOP_RESULT": "skipped",
+            }).returncode, 0)
+
+
+
 if __name__ == "__main__":
     unittest.main()

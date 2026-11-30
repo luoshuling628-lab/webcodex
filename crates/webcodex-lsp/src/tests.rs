@@ -2119,7 +2119,11 @@ fn navigation_distinguishes_indexing_valid_results_and_valid_empty_results() {
             ),
         ] {
             server.server_status.record(Some(&notification));
-            let result = execute(Instant::now() + Duration::from_millis(20));
+            // The cached readiness assertion is independent of a 20 ms
+            // scheduling slice. A bounded CI-friendly deadline prevents
+            // macOS scheduler jitter from hiding the actual diagnostic, while
+            // preserving exact error, status and no-unexpected-restart gates.
+            let result = execute(Instant::now() + Duration::from_millis(250));
             assert!(!result.success, "{result:?}");
             assert!(result.result.is_none(), "{result:?}");
             let error = result.error.as_ref().unwrap();

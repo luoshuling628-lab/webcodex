@@ -53,6 +53,9 @@ jobs:
       needs_docker: ${{ steps.classify.outputs.needs_docker == 'true' || (steps.classify.outputs.needs_docker == '' && steps.classify.outputs.needs_full_native == 'true') }}
       needs_desktop_package: ${{ steps.classify.outputs.needs_desktop_package }}
       needs_full_native: ${{ steps.classify.outputs.needs_full_native }}
+      # Explicit Ruoshui Windows-target admission only, bound to one internal PR
+      # base. Default, merge-group, full run-ci and other release paths stay native.
+      ruoshui_windows_only: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == github.repository_owner && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'ruoshui/webcodex-retirement-fence-20261113' && contains(github.event.pull_request.labels.*.name, 'ruoshui-windows-only') && !contains(github.event.pull_request.labels.*.name, 'run-ci') }}
       categories: ${{ steps.classify.outputs.categories }}
       reason: ${{ steps.classify.outputs.reason }}
     steps:
@@ -538,7 +541,9 @@ jobs:
 
   test-macos-core:
     needs: changes
-    if: needs.changes.outputs.needs_macos == 'true'
+    # This candidate is delivered exclusively as Ruoshui Windows/WSL Runner.
+    # All other PRs, release branches and merge groups retain macOS coverage.
+    if: needs.changes.outputs.needs_macos == 'true' && needs.changes.outputs.ruoshui_windows_only != 'true'
     # Daily macOS coverage uses Apple Silicon. Intel is intentionally reserved for
     # explicit/release-time extended-native validation.
     strategy:
@@ -579,7 +584,7 @@ jobs:
 
   test-macos-desktop:
     needs: changes
-    if: needs.changes.outputs.needs_macos_desktop == 'true'
+    if: needs.changes.outputs.needs_macos_desktop == 'true' && needs.changes.outputs.ruoshui_windows_only != 'true'
     # Keep the common Apple-Silicon Desktop package validation path-aware. The
     # corresponding Intel DMG build/smoke lives in extended-native CI.
     strategy:
@@ -721,8 +726,8 @@ jobs:
         env:
           CONTRACT_RESULT: ${{ needs.contract.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
-          NEEDS_CORE: ${{ needs.changes.outputs.needs_macos }}
-          NEEDS_DESKTOP: ${{ needs.changes.outputs.needs_macos_desktop }}
+          NEEDS_CORE: ${{ needs.changes.outputs.needs_macos == 'true' && needs.changes.outputs.ruoshui_windows_only != 'true' }}
+          NEEDS_DESKTOP: ${{ needs.changes.outputs.needs_macos_desktop == 'true' && needs.changes.outputs.ruoshui_windows_only != 'true' }}
           CORE_RESULT: ${{ needs.test-macos-core.result }}
           DESKTOP_RESULT: ${{ needs.test-macos-desktop.result }}
         run: |
