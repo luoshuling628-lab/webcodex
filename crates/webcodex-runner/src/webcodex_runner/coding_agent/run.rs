@@ -407,6 +407,10 @@ impl CodingAgentManager {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let mut model_text_hasher = Sha256::new();
+        // Keep an exact, bounded terminal answer independently of the
+        // presentation event ring, which may evict early text chunks.
+        // Overflow means NO complete text, not a truncated "full" answer.
+        let mut complete_model_text = Some(String::new());
         let mut model_text_chunks = 0_u64;
         let mut model_text_bytes = 0_u64;
         let mut model_boundary_invalid = false;
@@ -465,6 +469,15 @@ impl CodingAgentManager {
                                 .and_then(Value::as_str)
                             {
                                 model_text_hasher.update(raw.as_bytes());
+                                if let Some(text) = complete_model_text.as_mut() {
+                                    if text.len().saturating_add(raw.len())
+                                        <= webcodex_core::coding_agent::CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES
+                                    {
+                                        text.push_str(raw);
+                                    } else {
+                                        complete_model_text = None;
+                                    }
+                                }
                                 model_text_chunks = model_text_chunks.saturating_add(1);
                                 model_text_bytes =
                                     model_text_bytes.saturating_add(raw.len() as u64);
@@ -664,6 +677,7 @@ impl CodingAgentManager {
                                         model_text_sha256,
                                         model_text_chunk_count: model_text_chunks,
                                         model_text_bytes,
+                                        complete_model_text,
                                     });
                                 }
                             }
