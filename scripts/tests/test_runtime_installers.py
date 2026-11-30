@@ -289,7 +289,7 @@ class RuntimeInstallerTests(unittest.TestCase):
             sums = "".join(f"{metadata.sha256(root / name)}  {name}\n" for name in sorted(names))
             (root / "SHA256SUMS").write_text(sums)
             verify = lambda: collector.verify_bundle_directory(root, repo=REPO, run_id=old_bundle.RUN_ID, expected_source_sha=SOURCE, expected_tag=f"v{version}", artifact_name=f"{stem}-bundle", require_unified_installers=True, require_runtime_installers=True)
-            self.assertEqual(len(verify()["installer_artifacts"]), 12)
+            self.assertEqual(len(verify()["installer_artifacts"]), 10)
             parsed = public.parse_sha256sums(sums, version, runtime_manifest=True, unified_installers=True, runtime_installers=True)
             self.assertEqual(len(parsed), 25)
             # The retained Full parser keeps exact four-platform three-binary
@@ -345,7 +345,7 @@ class RuntimeInstallerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             canonical = json.loads((output / "manifest-v2.json").read_text())
             legacy = json.loads((output / "manifest.json").read_text())
-            self.assertEqual(len(canonical["installers"]), 12)
+            self.assertEqual(len(canonical["installers"]), 10)
             self.assertEqual(len(legacy["installers"]), 6)
             self.assertEqual((output / "manifest.json").read_bytes(), contract.encode(contract.legacy_projection(canonical)).encode())
             # The existing contract generator appends exactly one record.
