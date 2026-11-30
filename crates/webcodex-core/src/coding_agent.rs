@@ -6,8 +6,8 @@
 //! this module.
 
 use schemars::JsonSchema;
-use sha2::Digest;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::collections::BTreeMap;
 
 pub const CODING_AGENT_MAX_PROVIDERS: usize = 8;
@@ -728,13 +728,18 @@ pub fn validate_response_for_request(
                 }
                 if let Some(full_text) = boundary.complete_model_text.as_ref() {
                     let digest = sha2::Sha256::digest(full_text.as_bytes());
-                    let actual = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                    let actual = digest
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
                     if full_text.is_empty()
                         || full_text.len() > CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES
                         || full_text.len() as u64 != boundary.model_text_bytes
                         || actual != boundary.model_text_sha256
                     {
-                        return Err("CodingAgentRun model text complete SHA or length mismatch".into());
+                        return Err(
+                            "CodingAgentRun model text complete SHA or length mismatch".into()
+                        );
                     }
                 }
             }
@@ -1414,7 +1419,9 @@ mod tests {
     fn complete_acp_model_text_must_match_untruncated_sha256_and_exact_bytes() {
         let original = r#"{"s04":"HUMAN_SELECTION_PENDING","saved":false}"#;
         let sha256 = Sha256::digest(original.as_bytes())
-            .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let request = CodingAgentRequest::Observe(CodingAgentObserveRequest {
             run_id: "wc_agent_run_semantic_matrix".to_string(),
             after_sequence: None,
@@ -1446,15 +1453,21 @@ mod tests {
         assert!(validate_response_for_request(&request, &good).is_ok());
         let mut bad = good.clone();
         if let Some(CodingAgentResponsePayload::Observe { observation }) = bad.payload.as_mut() {
-            observation.model_boundary.as_mut().unwrap().complete_model_text =
-                Some("tampered response".to_string());
+            observation
+                .model_boundary
+                .as_mut()
+                .unwrap()
+                .complete_model_text = Some("tampered response".to_string());
         }
         assert!(validate_response_for_request(&request, &bad).is_err());
         let mut too_long = good;
-        if let Some(CodingAgentResponsePayload::Observe { observation }) =
-            too_long.payload.as_mut()
+        if let Some(CodingAgentResponsePayload::Observe { observation }) = too_long.payload.as_mut()
         {
-            observation.model_boundary.as_mut().unwrap().complete_model_text =
+            observation
+                .model_boundary
+                .as_mut()
+                .unwrap()
+                .complete_model_text =
                 Some("x".repeat(CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES + 1));
         }
         assert!(validate_response_for_request(&request, &too_long).is_err());
