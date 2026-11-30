@@ -7,7 +7,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const CODING_AGENT_MAX_PROVIDERS: usize = 8;
