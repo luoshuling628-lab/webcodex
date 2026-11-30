@@ -1112,6 +1112,7 @@ impl ToolRuntime {
                             model_text_sha256: wire.model_text_sha256.clone(),
                             chunk_count: wire.model_text_chunk_count,
                             text_bytes: wire.model_text_bytes,
+                            complete_model_text: wire.complete_model_text.clone(),
                         };
                         match super::host_proof::HostProofLedger::from_server_environment() {
                             Ok(ledger) => match ledger.issue_verified_acp_transport(&verified) {
