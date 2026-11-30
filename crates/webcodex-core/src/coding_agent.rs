@@ -6,6 +6,7 @@
 //! this module.
 
 use schemars::JsonSchema;
+use sha2::Digest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
