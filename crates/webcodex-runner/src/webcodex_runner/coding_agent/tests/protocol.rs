@@ -341,7 +341,9 @@ fn event_ring_capacity_and_continuation_are_bounded() {
     };
     let raw_model_text = format!(
         "hello{}",
-        (0..300).map(|index| format!("m{index}")).collect::<String>()
+        (0..300)
+            .map(|index| format!("m{index}"))
+            .collect::<String>()
     );
     assert_eq!(
         raw_boundary.complete_model_text.as_deref(),
@@ -350,7 +352,9 @@ fn event_ring_capacity_and_continuation_are_bounded() {
     assert_eq!(raw_boundary.model_text_chunk_count, 301);
     assert_eq!(raw_boundary.model_text_bytes, raw_model_text.len() as u64);
     let digest = Sha256::digest(raw_model_text.as_bytes())
-        .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     assert_eq!(raw_boundary.model_text_sha256, digest);
     let second = entry.observe(Some(first.next_sequence), 32, 0).unwrap();
     assert!(second.run.state.terminal());
