@@ -129,6 +129,24 @@ pub(super) fn output_schema_for_tool(name: &str) -> Option<Value> {
                 ("has_more", schema_type("boolean", "True when retained newer events remain after this page.")),
                 ("history_lost", schema_type("boolean", "True when the requested cursor predates retained history or the Server epoch rebaselined.")),
                 ("first_retained_sequence", schema_type("integer", "First currently retained Runner event sequence.")),
+                ("complete_model_text", json!({
+                    "type": "string",
+                    "maxLength": webcodex_core::coding_agent::CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES,
+                    "description": "Optional exact entire terminal ACP model text, independently SHA-checked by the Server against raw Runner stream. Never synthesized from evicted display events. Absence means complete output unavailable."
+                })),
+                ("complete_model_text_sha256", json!({
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "SHA-256 of complete_model_text, only if the full bounded output exists."
+                })),
+                ("complete_model_text_bytes", json!({
+                    "type": "integer", "minimum": 1,
+                    "maximum": webcodex_core::coding_agent::CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES,
+                })),
+                ("complete_model_text_source", json!({
+                    "type": "string", "const": "ACP_RAW_WIRE_VERIFIED_BY_HOST",
+                    "description": "Host-verified ACP model text transport, not native ChatGPT Skill semantic-consumption or Runtime promotion proof."
+                })),
             ]);
             Some(wrapped_output_schema(fields))
         }
