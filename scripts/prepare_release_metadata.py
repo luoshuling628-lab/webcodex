@@ -19,10 +19,10 @@ except ImportError:
     import package_unified_installer as packaging
 
 ROOT = Path(__file__).resolve().parent.parent
-RUNTIME_PLATFORMS = ("linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "win32-x64", "win32-arm64")
+RUNTIME_PLATFORMS = ("linux-x64", "linux-arm64", "win32-x64", "win32-arm64")
 PLATFORMS = RUNTIME_PLATFORMS
-PRIMARY_DESKTOP_PLATFORMS = ("darwin-arm64", "win32-x64", "win32-arm64")
-LEGACY_DESKTOP_PLATFORMS = ("darwin-x64", *PRIMARY_DESKTOP_PLATFORMS)
+PRIMARY_DESKTOP_PLATFORMS = ("win32-x64", "win32-arm64")
+LEGACY_DESKTOP_PLATFORMS = PRIMARY_DESKTOP_PLATFORMS
 SUPPLEMENTAL_DESKTOP_FIRST_VERSION = (0, 4, 3)
 BINARIES = ("webcodex", "webcodex-server", "webcodex-runner")
 INSTALLER_TARGETS = {
@@ -30,8 +30,6 @@ INSTALLER_TARGETS = {
     "linux-x64-rpm": ("linux-x64", "rpm"),
     "linux-arm64-deb": ("linux-arm64", "deb"),
     "linux-arm64-rpm": ("linux-arm64", "rpm"),
-    "darwin-x64-pkg": ("darwin-x64", "pkg"),
-    "darwin-arm64-pkg": ("darwin-arm64", "pkg"),
     "win32-x64-exe": ("win32-x64", "exe"),
     "win32-arm64-exe": ("win32-arm64", "exe"),
 }
