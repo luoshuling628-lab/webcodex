@@ -31,7 +31,7 @@ use webcodex_core::coding_agent::CodingAgentCancelRequest;
 use webcodex_core::coding_agent::{
     validate_coding_agent_run_snapshot, validate_request, CodingAgentConfigValue,
     CodingAgentDispatchState, CodingAgentEvent, CodingAgentEventKind, CodingAgentExecutionState,
-    CodingAgentObserveResult, CodingAgentProvider, CodingAgentRequest, CodingAgentResponse,
+    CodingAgentModelBoundary, CodingAgentObserveResult, CodingAgentProvider, CodingAgentRequest, CodingAgentResponse,
     CodingAgentResponsePayload, CodingAgentRunInventory, CodingAgentRunSnapshot,
     CodingAgentRunState, CodingAgentTerminal, CodingAgentUsage,
     CODING_AGENT_MAX_EVENTS_PER_RESPONSE, CODING_AGENT_MAX_INVENTORY_RUNS,
@@ -66,6 +66,8 @@ struct LiveRunState {
     events: VecDeque<CodingAgentEvent>,
     first_retained_sequence: u64,
     next_sequence: u64,
+    /// Volatile ACP text-wire observation; never inferred from durable terminal.
+    model_boundary: Option<CodingAgentModelBoundary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +93,7 @@ impl RunEntry {
                 events: VecDeque::new(),
                 first_retained_sequence: 1,
                 next_sequence: 1,
+                model_boundary: None,
             }),
             changed: Condvar::new(),
             cancel_requested: AtomicBool::new(false),
@@ -145,6 +148,20 @@ impl RunEntry {
         }
         state.snapshot.observation_revision = state.snapshot.observation_revision.saturating_add(1);
         state.snapshot.updated_at = now();
+        self.changed.notify_all();
+    }
+
+    fn publish_model_boundary(&self, boundary: CodingAgentModelBoundary) {
+        let mut state = self.state.lock().unwrap();
+        // Only a successfully committed, completed end_turn can have a
+        // verified ACP text-wire observation. Never manufacture a record on
+        // cancellation, timeout, loss, replay or historical reconciliation.
+        if state.snapshot.state != CodingAgentRunState::Completed {
+            return;
+        }
+        state.model_boundary = Some(boundary);
+        state.snapshot.observation_revision =
+            state.snapshot.observation_revision.saturating_add(1);
         self.changed.notify_all();
     }
 
@@ -203,6 +220,7 @@ impl RunEntry {
             next_sequence: last,
             has_more,
             history_lost,
+            model_boundary: state.model_boundary.clone(),
         })
     }
 }
