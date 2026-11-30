@@ -1542,7 +1542,8 @@ impl ToolRuntime {
             .await;
         match self.reconcile_run(run_id, authority, auth).await {
             Ok(Some(binding)) => {
-                if let Err(message) = self.coding_agent_runs
+                if let Err(message) = self
+                    .coding_agent_runs
                     .pin_authorized_prompt_hash(run_id, authorized_prompt)
                     .await
                 {
