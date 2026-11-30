@@ -432,6 +432,20 @@ impl CodingAgentRequest {
     }
 }
 
+/// Runner-observed ACP transport facts. These digests cover the exact text
+/// handed to session/prompt and the concatenation of untruncated
+/// agent_message_chunk text received from the child process. They prove
+/// observed transport only, NOT semantic model/Skill consumption or new-chat
+/// routing; that requires independent Host-side context binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodingAgentModelBoundary {
+    pub prompt_sha256: String,
+    pub model_text_sha256: String,
+    pub model_text_chunk_count: u64,
+    pub model_text_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodingAgentObserveResult {
@@ -441,6 +455,9 @@ pub struct CodingAgentObserveResult {
     pub next_sequence: u64,
     pub has_more: bool,
     pub history_lost: bool,
+    /// Volatile until a separate authoritative receipt is durably committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_boundary: Option<CodingAgentModelBoundary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -685,6 +702,21 @@ pub fn validate_response_for_request(
     let run = match (request, payload) {
         (CodingAgentRequest::Start(_), CodingAgentResponsePayload::Start { run }) => run,
         (CodingAgentRequest::Observe(_), CodingAgentResponsePayload::Observe { observation }) => {
+            if let Some(boundary) = &observation.model_boundary {
+                let digest_valid = |digest: &str| {
+                    digest.len() == 64
+                        && digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                };
+                if observation.run.state != CodingAgentRunState::Completed
+                    || observation.run.execution_state != CodingAgentExecutionState::Completed
+                    || !digest_valid(&boundary.prompt_sha256)
+                    || !digest_valid(&boundary.model_text_sha256)
+                    || boundary.model_text_chunk_count == 0
+                    || boundary.model_text_bytes == 0
+                {
+                    return Err("CodingAgentRun ACP model boundary evidence is invalid".into());
+                }
+            }
             if observation.events.len() > CODING_AGENT_MAX_EVENTS_PER_RESPONSE {
                 return Err("CodingAgentRun response contains too many events".to_string());
             }
@@ -1345,6 +1377,7 @@ mod tests {
                 next_sequence: 1,
                 has_more: false,
                 history_lost: false,
+                model_boundary: None,
             },
         });
         let observe_request = CodingAgentRequest::Observe(CodingAgentObserveRequest {
