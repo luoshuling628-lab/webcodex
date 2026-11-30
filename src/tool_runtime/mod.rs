@@ -26,6 +26,9 @@ mod closeout_evidence;
 mod closeout_facts;
 mod closeout_projection;
 mod coding_agent;
+// Candidate Server-private receipt primitive; NOT a model-facing issuer.
+#[allow(dead_code)]
+mod host_proof;
 mod coding_task;
 mod coding_task_tools;
 mod communication;
