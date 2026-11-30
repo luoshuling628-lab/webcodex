@@ -2799,7 +2799,7 @@ mod tests {
             "wc_agent_run_model_full_terminal_123".to_string(),
             CodingAgentRunState::Completed, 1,
         );
-        let complete_text = "{\\"s04\\":\\"HUMAN_SELECTION_PENDING\\",\\"saved\\":false}";
+        let complete_text = r#"{"s04":"HUMAN_SELECTION_PENDING","saved":false}"#;
         let sha256 = Sha256::digest(complete_text.as_bytes())
             .iter().map(|b| format!("{b:02x}")).collect::<String>();
         let observation = CodingAgentObserveResult {
