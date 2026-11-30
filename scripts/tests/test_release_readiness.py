@@ -569,7 +569,10 @@ class WorkflowContractTests(unittest.TestCase):
             block = workflow[start:end]
             with self.subTest(job=job_name):
                 self.assertIn("needs: changes", block)
-                self.assertIn(f"if: needs.changes.outputs.{output_name} == 'true'", block)
+                if job_name.startswith("test-macos-"):
+                    self.assertIn("if: ${{ false }}", block)
+                else:
+                    self.assertIn(f"if: needs.changes.outputs.{output_name} == 'true'", block)
 
         for aggregate in ("test", "test-macos", "test-windows", "test-native"):
             start = workflow.index(f"  {aggregate}:\n")
