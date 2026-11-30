@@ -13,15 +13,14 @@ SOURCE_REF = f"release/v{VERSION}"
 
 
 class ReleaseDoctorTests(unittest.TestCase):
-    def test_current_repository_release_contract_is_six_platform(self) -> None:
+    def test_current_repository_release_contract_is_linux_windows_only(self) -> None:
         detail = doctor._platform_contract(Path.cwd())
-        self.assertIn("darwin-x64", detail)
-        self.assertIn("win32-arm64", detail)
-        self.assertIn("primary Desktop darwin-arm64, win32-x64, win32-arm64", detail)
-        self.assertIn("supplemental Desktop darwin-x64", detail)
+        self.assertIn("four-platform Linux/Windows", detail)
+        self.assertNotIn("darwin", detail)
+        self.assertIn("primary Desktop win32-x64, win32-arm64", detail)
         workflow = doctor._workflow_contract(Path.cwd())
-        self.assertIn("authoritative build", workflow)
-        self.assertIn("persistent macOS release signing", workflow)
+        self.assertIn("tag-bound release gates", workflow)
+        self.assertIn("macOS lanes are disabled", workflow)
 
     def test_version_contract_rejects_desktop_mismatch(self) -> None:
         versions = {
