@@ -1410,6 +1410,56 @@ mod tests {
         assert!(validate_response_for_request(&observe_request, &response).is_err());
     }
 
+    #[test]
+    fn complete_acp_model_text_must_match_untruncated_sha256_and_exact_bytes() {
+        let original = r#"{"s04":"HUMAN_SELECTION_PENDING","saved":false}"#;
+        let sha256 = Sha256::digest(original.as_bytes())
+            .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let request = CodingAgentRequest::Observe(CodingAgentObserveRequest {
+            run_id: "wc_agent_run_semantic_matrix".to_string(),
+            after_sequence: None,
+            limit: 32,
+            wait_secs: 0,
+        });
+        let good = CodingAgentResponse::success(CodingAgentResponsePayload::Observe {
+            observation: CodingAgentObserveResult {
+                run: snapshot(
+                    CodingAgentRunState::Completed,
+                    CodingAgentExecutionState::Completed,
+                    Some("end_turn"),
+                    None,
+                ),
+                events: Vec::new(),
+                first_retained_sequence: 138,
+                next_sequence: 270,
+                has_more: false,
+                history_lost: true,
+                model_boundary: Some(CodingAgentModelBoundary {
+                    prompt_sha256: "a".repeat(64),
+                    model_text_sha256: sha256,
+                    model_text_chunk_count: 269,
+                    model_text_bytes: original.len() as u64,
+                    complete_model_text: Some(original.to_string()),
+                }),
+            },
+        });
+        assert!(validate_response_for_request(&request, &good).is_ok());
+        let mut bad = good.clone();
+        if let Some(CodingAgentResponsePayload::Observe { observation }) = bad.payload.as_mut() {
+            observation.model_boundary.as_mut().unwrap().complete_model_text =
+                Some("tampered response".to_string());
+        }
+        assert!(validate_response_for_request(&request, &bad).is_err());
+        let mut too_long = good;
+        if let Some(CodingAgentResponsePayload::Observe { observation }) =
+            too_long.payload.as_mut()
+        {
+            observation.model_boundary.as_mut().unwrap().complete_model_text =
+                Some("x".repeat(CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES + 1));
+        }
+        assert!(validate_response_for_request(&request, &too_long).is_err());
+    }
+
     fn snapshot(
         state: CodingAgentRunState,
         execution_state: CodingAgentExecutionState,
