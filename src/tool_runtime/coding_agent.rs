@@ -2793,6 +2793,38 @@ mod tests {
     }
 
     #[test]
+    fn completed_exact_model_text_survives_older_event_ring_eviction() {
+        let tokens = CodingAgentServerState::default();
+        let binding = test_server_binding(
+            "wc_agent_run_model_full_terminal_123".to_string(),
+            CodingAgentRunState::Completed, 1,
+        );
+        let complete_text = "{\\"s04\\":\\"HUMAN_SELECTION_PENDING\\",\\"saved\\":false}";
+        let sha256 = Sha256::digest(complete_text.as_bytes())
+            .iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let observation = CodingAgentObserveResult {
+            run: binding.snapshot,
+            events: Vec::new(),
+            first_retained_sequence: 138,
+            next_sequence: 270,
+            has_more: false,
+            history_lost: false,
+            model_boundary: Some(webcodex_core::coding_agent::CodingAgentModelBoundary {
+                prompt_sha256: "a".repeat(64),
+                model_text_sha256: sha256.clone(),
+                model_text_chunk_count: 269,
+                model_text_bytes: complete_text.len() as u64,
+                complete_model_text: Some(complete_text.to_string()),
+            }),
+        };
+        let out = observe_projection(observation, &tokens, false);
+        assert_eq!(out["first_retained_sequence"], 138);
+        assert_eq!(out["complete_model_text"], complete_text);
+        assert_eq!(out["complete_model_text_sha256"], sha256);
+        assert_eq!(out["complete_model_text_source"], "ACP_RAW_WIRE_VERIFIED_BY_HOST");
+    }
+
+    #[test]
     fn successful_observe_projection_satisfies_schema_without_recovery_kind() {
         let schema = webcodex_tool_contracts::output_schema_for_tool("observe_coding_agent");
         let failure = serde_json::json!({
