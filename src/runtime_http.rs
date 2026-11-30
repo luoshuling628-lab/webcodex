@@ -606,34 +606,42 @@ pub async fn runtime_status(req: &mut Request, depot: &mut Depot, res: &mut Resp
 /// It cannot accept a claim or sign a model/Runner-supplied payload. Missing
 /// signer configuration or missing Host evidence fails closed.
 #[handler]
-pub async fn host_execution_receipt_read(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) {
+pub async fn host_execution_receipt_read(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let authorized = depot
         .obtain::<crate::auth::AuthContext>()
         .ok()
         .is_some_and(|auth| auth.is_admin_caller());
     if !authorized {
         res.status_code(StatusCode::FORBIDDEN);
-        res.render(json_error(StatusCode::FORBIDDEN, "Host proof readback requires administrator authority"));
+        res.render(json_error(
+            StatusCode::FORBIDDEN,
+            "Host proof readback requires administrator authority",
+        ));
         return;
     }
     let Some(reference) = req.query::<String>("ref") else {
         res.status_code(StatusCode::BAD_REQUEST);
-        res.render(json_error(StatusCode::BAD_REQUEST, "Receipt reference required"));
+        res.render(json_error(
+            StatusCode::BAD_REQUEST,
+            "Receipt reference required",
+        ));
         return;
     };
     let Some(directory) = std::env::var_os("WEBCODEX_HOST_PROOF_PRIVATE_DIR") else {
         res.status_code(StatusCode::SERVICE_UNAVAILABLE);
-        res.render(json_error(StatusCode::SERVICE_UNAVAILABLE, "Trusted Host receipt issuer is not configured"));
+        res.render(json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Trusted Host receipt issuer is not configured",
+        ));
         return;
     };
     let directory = std::path::PathBuf::from(directory);
     if !directory.is_absolute() {
         res.status_code(StatusCode::SERVICE_UNAVAILABLE);
-        res.render(json_error(StatusCode::SERVICE_UNAVAILABLE, "Trusted Host private receipt path is invalid"));
+        res.render(json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Trusted Host private receipt path is invalid",
+        ));
         return;
     }
     let key = std::env::var("WEBCODEX_HOST_PROOF_HMAC_B64")
@@ -645,7 +653,10 @@ pub async fn host_execution_receipt_read(
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
     let Some(key) = key else {
         res.status_code(StatusCode::SERVICE_UNAVAILABLE);
-        res.render(json_error(StatusCode::SERVICE_UNAVAILABLE, "Trusted Host proof signer is not configured"));
+        res.render(json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Trusted Host proof signer is not configured",
+        ));
         return;
     };
     let store = crate::tool_runtime::host_proof::HostProofLedger::new(directory, key);
@@ -660,7 +671,10 @@ pub async fn host_execution_receipt_read(
         }
         Err(_) => {
             res.status_code(StatusCode::BAD_REQUEST);
-            res.render(json_error(StatusCode::BAD_REQUEST, "Invalid or unauthenticated Host receipt"));
+            res.render(json_error(
+                StatusCode::BAD_REQUEST,
+                "Invalid or unauthenticated Host receipt",
+            ));
         }
     }
 }
