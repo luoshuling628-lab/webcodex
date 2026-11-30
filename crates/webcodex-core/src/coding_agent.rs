@@ -19,6 +19,9 @@ pub const CODING_AGENT_MAX_ENV_MAPPINGS: usize = 64;
 /// Maximum byte length of a declared ACP environment variable name.
 pub const CODING_AGENT_MAX_ENV_NAME_BYTES: usize = 256;
 pub const CODING_AGENT_MAX_RUN_ID_BYTES: usize = 96;
+/// Max exact model text carried over the authenticated ACP Observe path.
+/// Larger outputs retain only their complete SHA-256, never a truncated text claim.
+pub const CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES: usize = 16 * 1024;
 pub const CODING_AGENT_MAX_INTENT_FINGERPRINT_BYTES: usize = 96;
 pub const CODING_AGENT_MAX_PROJECT_ID_BYTES: usize = 512;
 pub const CODING_AGENT_MAX_PROJECT_ROOT_BYTES: usize = 4096;
@@ -444,6 +447,10 @@ pub struct CodingAgentModelBoundary {
     pub model_text_sha256: String,
     pub model_text_chunk_count: u64,
     pub model_text_bytes: u64,
+    /// Entire raw model answer, only when it fits the bounded trusted wire.
+    /// None means no complete text proof; never substitute event-ring excerpts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete_model_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -717,6 +724,17 @@ pub fn validate_response_for_request(
                     || boundary.model_text_bytes == 0
                 {
                     return Err("CodingAgentRun ACP model boundary evidence is invalid".into());
+                }
+                if let Some(full_text) = boundary.complete_model_text.as_ref() {
+                    let digest = sha2::Sha256::digest(full_text.as_bytes());
+                    let actual = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                    if full_text.is_empty()
+                        || full_text.len() > CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES
+                        || full_text.len() as u64 != boundary.model_text_bytes
+                        || actual != boundary.model_text_sha256
+                    {
+                        return Err("CodingAgentRun model text complete SHA or length mismatch".into());
+                    }
                 }
             }
             if observation.events.len() > CODING_AGENT_MAX_EVENTS_PER_RESPONSE {
