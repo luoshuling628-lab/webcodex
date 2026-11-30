@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -114,12 +114,31 @@ fn mac_sha256(key: &[u8; 32], message: &[u8]) -> String {
 }
 
 fn canonical_claim(claim: &Value) -> Result<Vec<u8>, String> {
-    // serde_json's default map is a sorted BTreeMap. Only scalar metadata
-    // are admitted here; Python's sort_keys/separators JSON shape matches.
-    if !claim.is_object() {
-        return Err("HOST_PROOF_CLAIM_NOT_OBJECT".into());
+    // Explicit key ordering, independent of serde_json's preserve_order feature.
+    // The verifier uses Python json.dumps(sort_keys=True, separators=(",", ":"),
+    // ensure_ascii=False); proofs contain only flat scalar metadata.
+    let fields = claim.as_object().ok_or("HOST_PROOF_CLAIM_NOT_OBJECT")?;
+    let mut keys = fields.keys().collect::<Vec<_>>();
+    keys.sort_unstable();
+    let mut bytes = vec![b'{'];
+    for (index, key) in keys.iter().enumerate() {
+        if index > 0 {
+            bytes.push(b',');
+        }
+        let value = &fields[*key];
+        if value.is_array() || value.is_object() || value.is_f64() {
+            return Err("HOST_PROOF_NONCANONICAL_FIELD".into());
+        }
+        bytes.extend_from_slice(
+            &serde_json::to_vec(key).map_err(|_| "HOST_PROOF_SERIALIZATION_FAILED")?,
+        );
+        bytes.push(b':');
+        bytes.extend_from_slice(
+            &serde_json::to_vec(value).map_err(|_| "HOST_PROOF_SERIALIZATION_FAILED")?,
+        );
     }
-    serde_json::to_vec(claim).map_err(|_| "HOST_PROOF_SERIALIZATION_FAILED".into())
+    bytes.push(b'}');
+    Ok(bytes)
 }
 
 fn validate_observed(event: &ServerObservedModelTerminal) -> Result<(), String> {
@@ -384,6 +403,20 @@ mod tests {
             s04_human_gate: None,
         }
     }
+    #[test]
+    fn hmac_contract_matches_python_canonical_unicode_json() {
+        let claim = json!({"z": 11, "b": "XYZ", "alpha": "中文", "active": false});
+        let canonical = canonical_claim(&claim).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&canonical).unwrap(),
+            r#"{"active":false,"alpha":"中文","b":"XYZ","z":11}"#
+        );
+        assert_eq!(
+            mac_sha256(&[3_u8; 32], &canonical),
+            "e85a0b676546db4278233ddd2f9d04400e917027a41c6eeb3d114415f7791742"
+        );
+    }
+
     #[test]
     fn signed_topic_and_dependent_opportunity_are_immutable_and_replayable() {
         let dir = std::env::temp_dir().join(format!("webcodex-host-proof-{}", Uuid::new_v4()));
