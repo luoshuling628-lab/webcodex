@@ -634,9 +634,9 @@ class DraftVerificationTests(unittest.TestCase):
                     timeout=5,
                 )
             self.assertTrue(summary["draft"])
-            self.assertEqual(len(summary["assets"]), 10)
+            self.assertEqual(len(summary["assets"]), 7)
 
-            desktop_name = meta["desktop_artifacts"]["darwin-arm64"]["filename"]
+            desktop_name = meta["desktop_artifacts"]["win32-arm64"]["filename"]
             desktop_asset = next(asset for asset in release["assets"] if asset["name"] == desktop_name)
             desktop_asset["digest"] = "sha256:" + "0" * 64
             with mock.patch.object(publication.collector, "resolve_github_token", return_value="fake"), mock.patch.object(
@@ -725,9 +725,9 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("run-name: Release build ${{ inputs.tag }} ${{ inputs.request_id }}", workflow)
         self.assertIn("^rb_[0-9a-f]{24}$", workflow)
         self.assertIn("default: manual", workflow)
-        self.assertIn("platform: darwin-x64", workflow)
-        self.assertIn("runner: macos-15-intel", workflow)
-        self.assertIn("rust_host: x86_64-apple-darwin", workflow)
+        # Legacy Mac source may remain, but its release job is not admitted.
+        self.assertIn("  macos:\n    needs: prepare\n", workflow)
+        self.assertIn("    if: ${{ false }}", workflow)
         self.assertNotIn('rustc -vV | grep -Fxq "host:', workflow)
         self.assertNotIn('file "$binary" | grep -Fq "$EXPECTED_FILE_ARCH"', workflow)
 
