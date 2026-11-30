@@ -537,6 +537,43 @@ mod tests {
         }
     }
     #[test]
+    fn authenticated_acp_wire_receipt_cannot_be_relabelled_as_skill_consumption() {
+        let dir = std::env::temp_dir().join(format!("webcodex-acp-wire-{}", Uuid::new_v4()));
+        let ledger = HostProofLedger::new(dir.clone(), [14_u8; 32]);
+        let fact = VerifiedAcpTransport {
+            run_id: "wc_agent_run_realwire1234".into(),
+            project: "agent:ruoshui-independent-canary-20261015:exact".into(),
+            provider_id: "codex".into(),
+            runner_instance_id: "runner-instance-verified-123".into(),
+            prompt_sha256: "1".repeat(64),
+            model_text_sha256: "2".repeat(64),
+            chunk_count: 2,
+            text_bytes: 42,
+        };
+        let receipt = ledger.issue_verified_acp_transport(&fact).unwrap();
+        assert_eq!(ledger.issue_verified_acp_transport(&fact).unwrap(), receipt);
+        let value = ledger.read(&receipt).unwrap().unwrap();
+        assert_eq!(value["claim"]["event_kind"], "acp_model_transport_completed");
+        assert_eq!(value["claim"]["runtime_admission_authority"], false);
+        assert_eq!(value["claim"]["skill_semantic_consumption_verified"], false);
+        assert_eq!(value["claim"]["new_chat_auto_dispatch_verified"], false);
+        assert_eq!(value["claim"]["model_text_sha256"], "2".repeat(64));
+        let mut changed = fact.clone();
+        changed.model_text_sha256 = "3".repeat(64);
+        assert_eq!(
+            ledger.issue_verified_acp_transport(&changed).unwrap_err(),
+            "HOST_ACP_TRANSPORT_REPLAY_CONFLICT"
+        );
+        let mut tampered: Value = serde_json::from_slice(
+            &fs::read(ledger.path_for(&receipt).unwrap()).unwrap()
+        ).unwrap();
+        tampered["claim"]["skill_semantic_consumption_verified"] = json!(true);
+        fs::write(ledger.path_for(&receipt).unwrap(), serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(ledger.read(&receipt).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn hmac_contract_matches_python_canonical_unicode_json() {
         let claim = json!({"z": 11, "b": "XYZ", "alpha": "中文", "active": false});
         let canonical = canonical_claim(&claim).unwrap();
