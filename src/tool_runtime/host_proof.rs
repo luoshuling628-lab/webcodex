@@ -417,6 +417,45 @@ impl HostProofLedger {
     /// A factual ACP transport receipt, intentionally disjoint from the
     /// `ruoshui.host.provider-execution.v1` admission proof contract. It must
     /// never be accepted as a skill-consumption or ChatGPT auto-routing receipt.
+    /// Read-only stable lookup of an existing *transport-only* receipt.
+    /// HMAC key remains inside the private Server; no alternative issuance
+    /// path, no signed claim accepted from Runner/model/user.
+    pub(crate) fn read_acp_by_run_and_prompt(
+        &self,
+        run_id: &str,
+        authorized_prompt_sha256: &str,
+    ) -> Result<Option<Value>, String> {
+        webcodex_core::coding_agent::validate_run_id(run_id)
+            .map_err(|_| "HOST_ACP_RUN_ID_INVALID")?;
+        if !hex_sha256(authorized_prompt_sha256) {
+            return Err("HOST_ACP_PROMPT_DIGEST_INVALID".into());
+        }
+        let reference = mac_sha256(
+            &self.key,
+            format!(
+                "ruoshui.host.acp-transport.ref.v1\0{}\0{}",
+                run_id, authorized_prompt_sha256
+            )
+            .as_bytes(),
+        );
+        let receipt = self.read(&reference)?;
+        if let Some(envelope) = receipt.as_ref() {
+            let claim = &envelope["claim"];
+            if claim["contract"] != "ruoshui.host.acp-transport.v1"
+                || claim["event_kind"] != "acp_model_transport_completed"
+                || claim["evidence_class"] != "ACP_TRANSPORT_ONLY"
+                || claim["run_id"] != run_id
+                || claim["prompt_sha256"] != authorized_prompt_sha256
+                || claim["runtime_admission_authority"] != false
+                || claim["skill_semantic_consumption_verified"] != false
+                || claim["new_chat_auto_dispatch_verified"] != false
+            {
+                return Err("HOST_ACP_LOOKUP_CLAIM_MISMATCH".into());
+            }
+        }
+        Ok(receipt)
+    }
+
     pub(crate) fn issue_verified_acp_transport(
         &self,
         observed: &VerifiedAcpTransport,
