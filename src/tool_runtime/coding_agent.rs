@@ -763,6 +763,7 @@ impl ToolRuntime {
                             &request_id,
                             &prepared.run_id,
                             &prepared.authority_fingerprint,
+                            &prepared.instruction,
                             recording_session_id,
                             auth,
                         )
@@ -1531,6 +1532,7 @@ impl ToolRuntime {
         request_id: &str,
         run_id: &str,
         authority: &str,
+        authorized_prompt: &str,
         recording_session_id: Option<String>,
         auth: Option<&AuthContext>,
     ) -> CodingAgentTypedStartOutcome {
@@ -1540,6 +1542,18 @@ impl ToolRuntime {
             .await;
         match self.reconcile_run(run_id, authority, auth).await {
             Ok(Some(binding)) => {
+                if let Err(message) = self.coding_agent_runs
+                    .pin_authorized_prompt_hash(run_id, authorized_prompt)
+                    .await
+                {
+                    return CodingAgentTypedStartOutcome::Failure(CodingAgentStartFailure {
+                        kind: "coding_agent_prompt_origin_unverified".to_string(),
+                        message,
+                        certainty: CodingAgentStartCertainty::OutcomeUnknown,
+                        recovery: RecoveryKind::Reconcile,
+                        run_id: run_id.to_string(),
+                    });
+                }
                 self.coding_agent_runs
                     .attach_recorder(run_id, recording_session_id)
                     .await;
