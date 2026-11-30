@@ -196,8 +196,13 @@ impl RunEntry {
             state = next;
         }
         let requested = after.unwrap_or_else(|| state.first_retained_sequence.saturating_sub(1));
-        let history_lost =
-            after.is_some_and(|value| value.saturating_add(1) < state.first_retained_sequence);
+        // A caller without a cursor asks for the beginning of the Run.
+        // If the ring already evicted early chunks, that is still history
+        // loss. Previously this branch falsely returned false and downstream
+        // S03 incorrectly treated a JSON suffix as a complete model answer.
+        let history_lost = after.map_or(state.first_retained_sequence > 1, |value| {
+            value.saturating_add(1) < state.first_retained_sequence
+        });
         let effective = requested.max(state.first_retained_sequence.saturating_sub(1));
         let mut events = state
             .events
