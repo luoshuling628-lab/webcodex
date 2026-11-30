@@ -482,6 +482,10 @@ mod durability_tests {
         git(&source, &["add", "."]);
         git(&source, &["commit", "-m", "second"]);
         let sha = git(&source, &["rev-parse", "HEAD"]);
+        // Production enrollment fingerprints the filesystem-canonicalized
+        // source root. Windows temp paths can be lexical aliases of that root;
+        // fixture registration must use the real identity, not its alias.
+        let canonical_source = super::super::shell::canonicalize_existing(&source).unwrap();
         let child_cli = super::managed_worktree::managed_worktree_git_cli_path(&child);
         git(
             &source,
@@ -500,9 +504,9 @@ mod durability_tests {
             "registration_source":"auto_registered", "managed_worktree":true,
             "registration_incarnation":"11111111-1111-4111-8111-111111111111",
             "managed_operation_id":"22222222-2222-4222-8222-222222222222",
-            "managed_source":source.to_string_lossy(),
+            "managed_source":canonical_source.to_string_lossy(),
             "managed_source_project_id":"fixture-source",
-            "managed_source_root_fingerprint":project_root_fingerprint(&source),
+            "managed_source_root_fingerprint":project_root_fingerprint(&canonical_source),
             "managed_base_sha":sha
         }))
         .unwrap();
@@ -530,7 +534,8 @@ mod durability_tests {
             ),
             Err("managed_reclaim_source_fingerprint_mismatch")
         );
-        managed.managed_source_root_fingerprint = Some(project_root_fingerprint(&source));
+        managed.managed_source_root_fingerprint =
+            Some(project_root_fingerprint(&canonical_source));
         managed.registration_incarnation = Some("not-a-uuid".to_owned());
         assert_eq!(
             super::managed_worktree::managed_worktree_reclaim_lineage_gate(
