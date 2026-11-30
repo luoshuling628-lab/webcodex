@@ -382,6 +382,7 @@ mod tests {
             &["config", "user.email", "fixture@example.invalid"],
         );
         fs::write(source.join("data.txt"), "recoverable").unwrap();
+        fs::write(source.join(".gitignore"), "*.cache\n").unwrap();
         git(&source, &["add", "."]);
         git(&source, &["commit", "-m", "fixture"]);
         git(&source, &["branch", "-M", "main"]);
@@ -474,6 +475,28 @@ mod tests {
         );
         assert!(child.join("unique.txt").exists());
         fs::remove_file(child.join("unique.txt")).unwrap();
+
+        // Git porcelain omits ignored files by default. Native closeout must
+        // check ignored payloads separately or Git can silently discard data.
+        fs::write(child.join("never-discard.cache"), "unique ignored content").unwrap();
+        assert_eq!(
+            super::super::execute_native_closeout_under_runner_fences(
+                &policy,
+                &registry,
+                &jobs,
+                &shells,
+                candidate.clone()
+            )
+            .unwrap_err(),
+            "managed_reclaim_ignored_content"
+        );
+        assert_eq!(
+            fs::read_to_string(child.join("never-discard.cache")).unwrap(),
+            "unique ignored content"
+        );
+        assert!(registry.join("fixture-child.toml").exists());
+        assert!(read_verified_terminal(&registry, &candidate).is_err());
+        fs::remove_file(child.join("never-discard.cache")).unwrap();
 
         // Read-only wire probe uses only the registered child and source:
         // no caller-supplied path or remote branch is accepted.
