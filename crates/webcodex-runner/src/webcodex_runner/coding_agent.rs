@@ -153,17 +153,16 @@ impl RunEntry {
 
     fn publish_model_boundary(&self, boundary: CodingAgentModelBoundary) {
         let mut state = self.state.lock().unwrap();
-        // Only a successfully committed, completed end_turn can have a
-        // verified ACP text-wire observation. Never manufacture a record on
-        // cancellation, timeout, loss, replay or historical reconciliation.
-        if state.snapshot.state != CodingAgentRunState::Completed {
+        // Pre-stage exact wire bytes only for an active ACP Run. They
+        // are NOT visible to observers until the same Run's completed
+        // terminal is durably committed. A failed commit/lost Run never
+        // exposes model output as verified, even after a Runner restart.
+        if state.snapshot.state != CodingAgentRunState::Running {
             return;
         }
         state.model_boundary = Some(boundary);
-        // Transient wire evidence is not a durable Run-state transition.
-        // Never advance a persisted snapshot revision for data that will
-        // deliberately disappear after Runner restart.
-        self.changed.notify_all();
+        // No separate notification: the atomic completed-terminal state
+        // publication will wake observers with both terminal and bytes.
     }
 
     fn observe(
@@ -226,7 +225,11 @@ impl RunEntry {
             next_sequence: last,
             has_more,
             history_lost,
-            model_boundary: state.model_boundary.clone(),
+            model_boundary: if state.snapshot.state == CodingAgentRunState::Completed {
+                state.model_boundary.clone()
+            } else {
+                None
+            },
         })
     }
 }
