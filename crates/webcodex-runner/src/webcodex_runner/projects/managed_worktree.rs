@@ -262,10 +262,22 @@ pub(super) fn source_mentions_worktree_path(
     worktree: &Path,
 ) -> Result<bool, &'static str> {
     let listing = managed_worktree_git_text(source, &["worktree", "list", "--porcelain"])?;
+    // Git for Windows can report a lexical alias of a filesystem-canonical
+    // worktree (for example an 8.3 name or redirected temp root). Check the
+    // real identity only while the target exists; never infer a missing
+    // worktree's deletion from a stale listing or loosen the source fence.
+    let canonical_worktree = canonicalize_existing(worktree).ok();
     Ok(listing
         .lines()
         .filter_map(|line| line.strip_prefix("worktree "))
-        .any(|path| paths_equal(Path::new(path), worktree)))
+        .any(|path| {
+            let listed = Path::new(path);
+            paths_equal(listed, worktree)
+                || canonical_worktree.as_ref().is_some_and(|target| {
+                    canonicalize_existing(listed)
+                        .is_ok_and(|listed_real| paths_equal(&listed_real, target))
+                })
+        }))
 }
 
 /**
