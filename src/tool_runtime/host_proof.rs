@@ -71,6 +71,14 @@ fn git_sha(input: &str) -> bool {
     input.len() == 40 && input.bytes().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
 }
 
+fn valid_package_revision(value: &str) -> bool {
+    let Some(suffix) = value.strip_prefix("wc_skillpkg_") else {
+        return false;
+    };
+    suffix.len() == 43
+        && suffix.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
 fn receipt_ref_safe(input: &str) -> bool {
     (16..=128).contains(&input.len())
         && input.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
@@ -123,7 +131,11 @@ fn validate_observed(event: &ServerObservedModelTerminal) -> Result<(), String> 
     }
     if event.phase == "runtime" {
         if !event.runtime_id.as_deref().is_some_and(|s| {
-            s.starts_with("RUNTIME-") && s.len() == "RUNTIME-20261130-001".len()
+            let Some((date, seq)) = s.strip_prefix("RUNTIME-").and_then(|v| v.split_once('-')) else {
+                return false;
+            };
+            date.len() == 8 && date.bytes().all(|c| c.is_ascii_digit())
+                && seq.len() == 3 && seq.bytes().all(|c| c.is_ascii_digit())
         }) || event.trigger_origin.as_deref() != Some("CHATGPT_USER_TURN")
             || !event.new_chat_trigger_id.as_deref().is_some_and(|s| s.len() >= 16)
         {
@@ -143,14 +155,14 @@ fn validate_observed(event: &ServerObservedModelTerminal) -> Result<(), String> 
         }
         HostModelEventKind::S03TopicExecution => {
             if event.parent_receipt_ref.is_some()
-                || !event.package_revision.as_deref().is_some_and(|s| s.starts_with("wc_skillpkg_"))
+                || !event.package_revision.as_deref().is_some_and(valid_package_revision)
             {
                 return Err("HOST_PROOF_TOPIC_PACKAGE_OR_PARENT_INVALID".into());
             }
         }
         HostModelEventKind::S03OpportunityExecution => {
             if !event.parent_receipt_ref.as_deref().is_some_and(receipt_ref_safe)
-                || !event.package_revision.as_deref().is_some_and(|s| s.starts_with("wc_skillpkg_"))
+                || !event.package_revision.as_deref().is_some_and(valid_package_revision)
                 || event.s04_human_gate.as_deref() != Some("PENDING_USER_CONFIRMATION")
             {
                 return Err("HOST_PROOF_OPPORTUNITY_PARENT_OR_S04_INVALID".into());
@@ -197,7 +209,7 @@ impl HostProofLedger {
         }
         let mac = envelope.get("mac").and_then(Value::as_str).ok_or("HOST_PROOF_MAC_MISSING")?;
         let expected = mac_sha256(&self.key, &canonical_claim(claim)?);
-        if mac != expected {
+        if !crate::config::constant_time_eq(mac.as_bytes(), expected.as_bytes()) {
             return Err("HOST_PROOF_MAC_INVALID".into());
         }
         Ok(Some(envelope))
@@ -231,7 +243,13 @@ impl HostProofLedger {
                 return Err("HOST_PROOF_PARENT_OUTPUT_MISSING".into());
             }
         }
-        let reference = Uuid::new_v4().simple().to_string();
+        // Stable, key-bound identity is an immutable per-run idempotency fence.
+        // A second attempt for the same signed model run hits create_new=false.
+        let seed = format!(
+            "ruoshui.host.receipt.ref.v1\\0{}\\0{}\\0{}",
+            event.kind.as_str(), event.request_id, event.model_run_id
+        );
+        let reference = mac_sha256(&self.key, seed.as_bytes());
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "HOST_PROOF_CLOCK_INVALID")?
