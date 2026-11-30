@@ -379,6 +379,139 @@ impl HostProofLedger {
     }
 }
 
+/// The WebCodex Server has verified this witness against its own exact
+/// authorized prompt and the authenticated, instance-pinned Runner response.
+/// It is *not* proof of a model reading or obeying a Skill.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedAcpTransport {
+    pub(crate) run_id: String,
+    pub(crate) project: String,
+    pub(crate) provider_id: String,
+    pub(crate) runner_instance_id: String,
+    pub(crate) prompt_sha256: String,
+    pub(crate) model_text_sha256: String,
+    pub(crate) chunk_count: u64,
+    pub(crate) text_bytes: u64,
+}
+
+impl HostProofLedger {
+    /// Shared Server-only configuration for issuer and independent readback.
+    /// Never select a Project-relative or Runner-supplied key directory.
+    pub(crate) fn from_server_environment() -> Result<Self, String> {
+        use base64::Engine as _;
+        let directory = std::env::var_os("WEBCODEX_HOST_PROOF_PRIVATE_DIR")
+            .ok_or("HOST_PROOF_PRIVATE_DIR_NOT_CONFIGURED")?;
+        let directory = PathBuf::from(directory);
+        if !directory.is_absolute() {
+            return Err("HOST_PROOF_PRIVATE_DIR_INVALID".into());
+        }
+        let secret = std::env::var("WEBCODEX_HOST_PROOF_HMAC_B64")
+            .map_err(|_| "HOST_PROOF_SIGNER_NOT_CONFIGURED")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(secret).map_err(|_| "HOST_PROOF_SIGNER_INVALID")?;
+        let key: [u8; 32] = bytes.try_into().map_err(|_| "HOST_PROOF_SIGNER_INVALID")?;
+        Ok(Self::new(directory, key))
+    }
+
+    /// A factual ACP transport receipt, intentionally disjoint from the
+    /// `ruoshui.host.provider-execution.v1` admission proof contract. It must
+    /// never be accepted as a skill-consumption or ChatGPT auto-routing receipt.
+    pub(crate) fn issue_verified_acp_transport(
+        &self,
+        observed: &VerifiedAcpTransport,
+    ) -> Result<String, String> {
+        if !observed.project.starts_with(RUOSHUI_PROJECT_PREFIX)
+            || !hex_sha256(&observed.prompt_sha256)
+            || !hex_sha256(&observed.model_text_sha256)
+            || observed.run_id.len() < 16
+            || observed.provider_id.is_empty()
+            || observed.runner_instance_id.len() < 8
+            || observed.chunk_count == 0
+            || observed.text_bytes == 0
+        {
+            return Err("HOST_ACP_TRANSPORT_BOUNDARY_INVALID".into());
+        }
+        let reference = mac_sha256(
+            &self.key,
+            format!(
+                "ruoshui.host.acp-transport.ref.v1\0{}\0{}",
+                observed.run_id, observed.prompt_sha256
+            ).as_bytes(),
+        );
+        if let Some(existing) = self.read(&reference)? {
+            let claim = &existing["claim"];
+            let match_existing = claim["contract"] == "ruoshui.host.acp-transport.v1"
+                && claim["project"] == observed.project
+                && claim["provider_id"] == observed.provider_id
+                && claim["runner_instance_id"] == observed.runner_instance_id
+                && claim["prompt_sha256"] == observed.prompt_sha256
+                && claim["model_text_sha256"] == observed.model_text_sha256
+                && claim["chunk_count"] == observed.chunk_count
+                && claim["text_bytes"] == observed.text_bytes;
+            return if match_existing {
+                Ok(reference)
+            } else {
+                Err("HOST_ACP_TRANSPORT_REPLAY_CONFLICT".into())
+            };
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "HOST_ACP_CLOCK_INVALID")?
+            .as_secs() as i64;
+        let claim = json!({
+            "contract":"ruoshui.host.acp-transport.v1",
+            "issuer":ISSUER,
+            "identity_namespace":"ruoshui",
+            "asset_namespace":"ruoshui-ai-os",
+            "receipt_ref":reference,
+            "event_kind":"acp_model_transport_completed",
+            "evidence_class":"ACP_TRANSPORT_ONLY",
+            "runtime_admission_authority":false,
+            "skill_semantic_consumption_verified":false,
+            "new_chat_auto_dispatch_verified":false,
+            "run_id":observed.run_id,
+            "project":observed.project,
+            "provider_id":observed.provider_id,
+            "runner_instance_id":observed.runner_instance_id,
+            "prompt_sha256":observed.prompt_sha256,
+            "model_text_sha256":observed.model_text_sha256,
+            "chunk_count":observed.chunk_count,
+            "text_bytes":observed.text_bytes,
+            "issued_at":now
+        });
+        let mac = mac_sha256(&self.key, &canonical_claim(&claim)?);
+        let bytes = serde_json::to_vec(&json!({"claim":claim,"mac":mac}))
+            .map_err(|_| "HOST_ACP_SERIALIZATION_FAILED")?;
+        if bytes.len() > MAX_RECEIPT_BYTES {
+            return Err("HOST_ACP_RECEIPT_OVERSIZE".into());
+        }
+        fs::create_dir_all(&self.private_dir).map_err(|_| "HOST_ACP_PRIVATE_DIR_UNAVAILABLE")?;
+        let path = self.path_for(&reference)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = match opts.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Racing issue for the same model run is not permission to
+                // overwrite. Require exact authenticated reread.
+                return match self.read(&reference)? {
+                    Some(_) => Err("HOST_ACP_REPLAY_RACE_REOBSERVE".into()),
+                    None => Err("HOST_ACP_REPLAY_RACE_UNVERIFIED".into()),
+                };
+            }
+            Err(_) => return Err("HOST_ACP_PRIVATE_WRITE_FAILED".into()),
+        };
+        file.write_all(&bytes).map_err(|_| "HOST_ACP_PRIVATE_WRITE_FAILED")?;
+        file.sync_all().map_err(|_| "HOST_ACP_PRIVATE_SYNC_FAILED")?;
+        Ok(reference)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
