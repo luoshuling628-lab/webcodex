@@ -46,6 +46,10 @@ class AggregateCancellationTests(unittest.TestCase):
         _, fields, script = aggregate(name)
         env = os.environ.copy()
         env.update({key: "true" if key.startswith("NEEDS_") else "success" for key in fields})
+        if name == "test-macos":
+            # Repository-wide decommission: both native Mac lanes must be skipped.
+            env.update(NEEDS_CORE="false", NEEDS_DESKTOP="false",
+                       CORE_RESULT="skipped", DESKTOP_RESULT="skipped")
         env.update(overrides)
         bash = shutil.which("bash")
         if bash is None:
@@ -58,7 +62,9 @@ class AggregateCancellationTests(unittest.TestCase):
             self.assertEqual(self.run_gate(name, {}).returncode, 0)
             _, fields, _ = aggregate(name)
             for lane in (key for key in fields if key.endswith("_RESULT")):
-                for result in ("failure", "cancelled", "skipped", ""):
+                rejected = ("failure", "cancelled", "") if name == "test-macos" and lane in (
+                    "CORE_RESULT", "DESKTOP_RESULT") else ("failure", "cancelled", "skipped", "")
+                for result in rejected:
                     with self.subTest(aggregate=name, lane=lane, result=result):
                         # Child cancellation is data, not workflow cancellation.
                         self.assertNotEqual(self.run_gate(name, {lane: result}).returncode, 0)
