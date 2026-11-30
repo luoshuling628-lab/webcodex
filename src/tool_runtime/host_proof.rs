@@ -64,11 +64,17 @@ fn hex_digest(input: &[u8]) -> String {
 }
 
 fn hex_sha256(input: &str) -> bool {
-    input.len() == 64 && input.bytes().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+    input.len() == 64
+        && input
+            .bytes()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
 }
 
 fn git_sha(input: &str) -> bool {
-    input.len() == 40 && input.bytes().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+    input.len() == 40
+        && input
+            .bytes()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
 }
 
 fn valid_package_revision(value: &str) -> bool {
@@ -76,12 +82,16 @@ fn valid_package_revision(value: &str) -> bool {
         return false;
     };
     suffix.len() == 43
-        && suffix.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        && suffix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
 fn receipt_ref_safe(input: &str) -> bool {
     (16..=128).contains(&input.len())
-        && input.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        && input
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
 fn mac_sha256(key: &[u8; 32], message: &[u8]) -> String {
@@ -131,13 +141,19 @@ fn validate_observed(event: &ServerObservedModelTerminal) -> Result<(), String> 
     }
     if event.phase == "runtime" {
         if !event.runtime_id.as_deref().is_some_and(|s| {
-            let Some((date, seq)) = s.strip_prefix("RUNTIME-").and_then(|v| v.split_once('-')) else {
+            let Some((date, seq)) = s.strip_prefix("RUNTIME-").and_then(|v| v.split_once('-'))
+            else {
                 return false;
             };
-            date.len() == 8 && date.bytes().all(|c| c.is_ascii_digit())
-                && seq.len() == 3 && seq.bytes().all(|c| c.is_ascii_digit())
+            date.len() == 8
+                && date.bytes().all(|c| c.is_ascii_digit())
+                && seq.len() == 3
+                && seq.bytes().all(|c| c.is_ascii_digit())
         }) || event.trigger_origin.as_deref() != Some("CHATGPT_USER_TURN")
-            || !event.new_chat_trigger_id.as_deref().is_some_and(|s| s.len() >= 16)
+            || !event
+                .new_chat_trigger_id
+                .as_deref()
+                .is_some_and(|s| s.len() >= 16)
         {
             return Err("HOST_PROOF_RUNTIME_DISPATCH_NOT_OBSERVED".into());
         }
@@ -155,14 +171,23 @@ fn validate_observed(event: &ServerObservedModelTerminal) -> Result<(), String> 
         }
         HostModelEventKind::S03TopicExecution => {
             if event.parent_receipt_ref.is_some()
-                || !event.package_revision.as_deref().is_some_and(valid_package_revision)
+                || !event
+                    .package_revision
+                    .as_deref()
+                    .is_some_and(valid_package_revision)
             {
                 return Err("HOST_PROOF_TOPIC_PACKAGE_OR_PARENT_INVALID".into());
             }
         }
         HostModelEventKind::S03OpportunityExecution => {
-            if !event.parent_receipt_ref.as_deref().is_some_and(receipt_ref_safe)
-                || !event.package_revision.as_deref().is_some_and(valid_package_revision)
+            if !event
+                .parent_receipt_ref
+                .as_deref()
+                .is_some_and(receipt_ref_safe)
+                || !event
+                    .package_revision
+                    .as_deref()
+                    .is_some_and(valid_package_revision)
                 || event.s04_human_gate.as_deref() != Some("PENDING_USER_CONFIRMATION")
             {
                 return Err("HOST_PROOF_OPPORTUNITY_PARENT_OR_S04_INVALID".into());
@@ -207,7 +232,10 @@ impl HostProofLedger {
         if claim.get("receipt_ref").and_then(Value::as_str) != Some(reference) {
             return Err("HOST_PROOF_RECEIPT_REF_MISMATCH".into());
         }
-        let mac = envelope.get("mac").and_then(Value::as_str).ok_or("HOST_PROOF_MAC_MISSING")?;
+        let mac = envelope
+            .get("mac")
+            .and_then(Value::as_str)
+            .ok_or("HOST_PROOF_MAC_MISSING")?;
         let expected = mac_sha256(&self.key, &canonical_claim(claim)?);
         if !crate::config::constant_time_eq(mac.as_bytes(), expected.as_bytes()) {
             return Err("HOST_PROOF_MAC_INVALID".into());
@@ -222,8 +250,13 @@ impl HostProofLedger {
         validate_observed(event)?;
         let mut parent_output: Option<String> = None;
         if event.kind == HostModelEventKind::S03OpportunityExecution {
-            let parent_ref = event.parent_receipt_ref.as_deref().ok_or("HOST_PROOF_PARENT_MISSING")?;
-            let parent = self.read(parent_ref)?.ok_or("HOST_PROOF_PARENT_NOT_FOUND")?;
+            let parent_ref = event
+                .parent_receipt_ref
+                .as_deref()
+                .ok_or("HOST_PROOF_PARENT_MISSING")?;
+            let parent = self
+                .read(parent_ref)?
+                .ok_or("HOST_PROOF_PARENT_NOT_FOUND")?;
             let claim = parent.get("claim").ok_or("HOST_PROOF_PARENT_MALFORMED")?;
             if claim["event_kind"] != "s03_topic_execution"
                 || claim["project"] != event.project
@@ -247,7 +280,9 @@ impl HostProofLedger {
         // A second attempt for the same signed model run hits create_new=false.
         let seed = format!(
             "ruoshui.host.receipt.ref.v1\0{}\0{}\0{}",
-            event.kind.as_str(), event.request_id, event.model_run_id
+            event.kind.as_str(),
+            event.request_id,
+            event.model_run_id
         );
         let reference = mac_sha256(&self.key, seed.as_bytes());
         let now = SystemTime::now()
@@ -315,8 +350,11 @@ impl HostProofLedger {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(&path).map_err(|_| "HOST_PROOF_CREATE_NEW_FAILED")?;
-        file.write_all(&bytes).map_err(|_| "HOST_PROOF_WRITE_FAILED")?;
+        let mut file = opts
+            .open(&path)
+            .map_err(|_| "HOST_PROOF_CREATE_NEW_FAILED")?;
+        file.write_all(&bytes)
+            .map_err(|_| "HOST_PROOF_WRITE_FAILED")?;
         file.sync_all().map_err(|_| "HOST_PROOF_SYNC_FAILED")?;
         Ok(reference)
     }
@@ -327,16 +365,22 @@ mod tests {
     use super::*;
     fn fixture(kind: HostModelEventKind) -> ServerObservedModelTerminal {
         ServerObservedModelTerminal {
-            kind, phase: "candidate".into(),
+            kind,
+            phase: "candidate".into(),
             project: "agent:ruoshui-independent-canary-20261015:exact".into(),
             request_id: "RPC-20261129-RUOSHUI-VIRAL-S03-SKILL-AUTO-001".into(),
-            binding_sha: "a".repeat(40), source_sha256: "b".repeat(64),
+            binding_sha: "a".repeat(40),
+            source_sha256: "b".repeat(64),
             model_run_id: Uuid::new_v4().to_string(),
             host_action_ref: Uuid::new_v4().to_string(),
-            model_input_sha256: "c".repeat(64), model_output_sha256: "d".repeat(64),
+            model_input_sha256: "c".repeat(64),
+            model_output_sha256: "d".repeat(64),
             package_revision: Some(format!("wc_skillpkg_{}", "A".repeat(43))),
-            package_activated: false, parent_receipt_ref: None,
-            runtime_id: None, trigger_origin: None, new_chat_trigger_id: None,
+            package_activated: false,
+            parent_receipt_ref: None,
+            runtime_id: None,
+            trigger_origin: None,
+            new_chat_trigger_id: None,
             s04_human_gate: None,
         }
     }
@@ -354,8 +398,14 @@ mod tests {
         let parent = ledger.read(&topic).unwrap().unwrap();
         let child = ledger.read(&next).unwrap().unwrap();
         assert_eq!(child["claim"]["parent_receipt_ref"], topic);
-        assert_eq!(child["claim"]["prior_output_sha256"], parent["claim"]["model_output_sha256"]);
-        assert_eq!(child["claim"]["s04_human_gate"], "PENDING_USER_CONFIRMATION");
+        assert_eq!(
+            child["claim"]["prior_output_sha256"],
+            parent["claim"]["model_output_sha256"]
+        );
+        assert_eq!(
+            child["claim"]["s04_human_gate"],
+            "PENDING_USER_CONFIRMATION"
+        );
         assert_eq!(child["claim"]["model_terminal"], "completed");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -374,7 +424,9 @@ mod tests {
     fn tampering_with_server_receipt_is_not_readable() {
         let dir = std::env::temp_dir().join(format!("webcodex-host-proof-{}", Uuid::new_v4()));
         let ledger = HostProofLedger::new(dir.clone(), [7_u8; 32]);
-        let reference = ledger.issue_from_host_observation(&fixture(HostModelEventKind::WechatVisualCompletion)).unwrap();
+        let reference = ledger
+            .issue_from_host_observation(&fixture(HostModelEventKind::WechatVisualCompletion))
+            .unwrap();
         let path = ledger.path_for(&reference).unwrap();
         let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         value["claim"]["source_sha256"] = json!("e".repeat(64));
