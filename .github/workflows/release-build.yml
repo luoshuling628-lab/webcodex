@@ -1362,18 +1362,12 @@ jobs:
           set -euo pipefail
           short_source="${SOURCE_SHA:0:12}"
           if [ "$BUILD_KIND" = release ]; then
-            desktop_darwin_x64="webcodex-desktop-v$VERSION-darwin-x64.dmg"
-            desktop_darwin_arm64="webcodex-desktop-v$VERSION-darwin-arm64.dmg"
             desktop_win32_x64="webcodex-desktop-v$VERSION-win32-x64-setup.exe"
             desktop_win32_arm64="webcodex-desktop-v$VERSION-win32-arm64-setup.exe"
           else
-            desktop_darwin_x64="webcodex-desktop-$INPUT_TAG-$short_source-v$VERSION-darwin-x64.dmg"
-            desktop_darwin_arm64="webcodex-desktop-$INPUT_TAG-$short_source-v$VERSION-darwin-arm64.dmg"
             desktop_win32_x64="webcodex-desktop-$INPUT_TAG-$short_source-v$VERSION-win32-x64-setup.exe"
             desktop_win32_arm64="webcodex-desktop-$INPUT_TAG-$short_source-v$VERSION-win32-arm64-setup.exe"
           fi
-          export DESKTOP_DARWIN_X64_FILENAME="$desktop_darwin_x64"
-          export DESKTOP_DARWIN_ARM64_FILENAME="$desktop_darwin_arm64"
           export DESKTOP_WIN32_X64_FILENAME="$desktop_win32_x64"
           export DESKTOP_WIN32_ARM64_FILENAME="$desktop_win32_arm64"
           expected=(
@@ -1383,29 +1377,15 @@ jobs:
             "$ARCHIVE_STEM-linux-arm64.tar.gz"
             "$ARCHIVE_STEM-linux-arm64.tar.gz.sha256"
             "linux-arm64-elf.txt"
-            "$ARCHIVE_STEM-darwin-x64.tar.gz"
-            "$ARCHIVE_STEM-darwin-x64.tar.gz.sha256"
-            "$ARCHIVE_STEM-darwin-arm64.tar.gz"
-            "$ARCHIVE_STEM-darwin-arm64.tar.gz.sha256"
             "$ARCHIVE_STEM-win32-x64.tar.gz"
             "$ARCHIVE_STEM-win32-x64.tar.gz.sha256"
             "$ARCHIVE_STEM-win32-arm64.tar.gz"
             "$ARCHIVE_STEM-win32-arm64.tar.gz.sha256"
-            "$desktop_darwin_arm64"
-            "$desktop_darwin_arm64.sha256"
-            "$desktop_darwin_arm64.evidence.json"
             "$desktop_win32_x64"
             "$desktop_win32_x64.sha256"
             "$desktop_win32_arm64"
             "$desktop_win32_arm64.sha256"
           )
-          if [ "$DESKTOP_DARWIN_X64_SUPPLEMENTAL" != true ]; then
-            expected+=(
-              "$desktop_darwin_x64"
-              "$desktop_darwin_x64.sha256"
-              "$desktop_darwin_x64.evidence.json"
-            )
-          fi
           if [ "$INCLUDE_UNIFIED_INSTALLERS" = true ]; then
             expected+=(
               "webcodex-unified-v$VERSION-linux-x64.deb"
@@ -1420,14 +1400,6 @@ jobs:
               "webcodex-unified-v$VERSION-linux-arm64.rpm.sha256"
               "webcodex-source-v$VERSION-linux-arm64.json"
               "webcodex-source-v$VERSION-linux-arm64.json.sha256"
-              "webcodex-unified-v$VERSION-darwin-x64.pkg"
-              "webcodex-unified-v$VERSION-darwin-x64.pkg.sha256"
-              "webcodex-source-v$VERSION-darwin-x64.json"
-              "webcodex-source-v$VERSION-darwin-x64.json.sha256"
-              "webcodex-unified-v$VERSION-darwin-arm64.pkg"
-              "webcodex-unified-v$VERSION-darwin-arm64.pkg.sha256"
-              "webcodex-source-v$VERSION-darwin-arm64.json"
-              "webcodex-source-v$VERSION-darwin-arm64.json.sha256"
               "webcodex-unified-v$VERSION-win32-x64.exe"
               "webcodex-unified-v$VERSION-win32-x64.exe.sha256"
               "webcodex-unified-v$VERSION-win32-x64.exe.provenance.json"
@@ -1464,14 +1436,11 @@ jobs:
             exit 1
           fi
 
-          platforms=(linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64)
+          platforms=(linux-x64 linux-arm64 win32-x64 win32-arm64)
           for platform in "${platforms[@]}"; do
             (cd candidate-input && sha256sum -c "$ARCHIVE_STEM-$platform.tar.gz.sha256")
           done
-          desktop_filenames=("$desktop_darwin_arm64" "$desktop_win32_x64" "$desktop_win32_arm64")
-          if [ "$DESKTOP_DARWIN_X64_SUPPLEMENTAL" != true ]; then
-            desktop_filenames=("$desktop_darwin_x64" "${desktop_filenames[@]}")
-          fi
+          desktop_filenames=("$desktop_win32_x64" "$desktop_win32_arm64")
           for desktop_filename in "${desktop_filenames[@]}"; do
             (cd candidate-input && sha256sum -c "$desktop_filename.sha256")
           done
@@ -1485,8 +1454,6 @@ jobs:
               "webcodex-unified-v$VERSION-linux-x64.rpm"
               "webcodex-unified-v$VERSION-linux-arm64.deb"
               "webcodex-unified-v$VERSION-linux-arm64.rpm"
-              "webcodex-unified-v$VERSION-darwin-x64.pkg"
-              "webcodex-unified-v$VERSION-darwin-arm64.pkg"
               "webcodex-unified-v$VERSION-win32-x64.exe"
               "webcodex-unified-v$VERSION-win32-arm64.exe"
             )
