@@ -234,8 +234,7 @@ impl HostProofLedger {
     /// deployment prerequisite, not a claim inferred from this guard.
     fn ensure_private_dir(&self, create: bool) -> Result<bool, String> {
         if create {
-            fs::create_dir_all(&self.private_dir)
-                .map_err(|_| "HOST_PROOF_DIR_NOT_AVAILABLE")?;
+            fs::create_dir_all(&self.private_dir).map_err(|_| "HOST_PROOF_DIR_NOT_AVAILABLE")?;
         }
         let metadata = match fs::symlink_metadata(&self.private_dir) {
             Ok(meta) => meta,
@@ -680,9 +679,8 @@ mod tests {
     #[cfg(unix)]
     fn private_ledger_restricts_directory_and_rejects_symlink() {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        let base = std::env::temp_dir().join(format!(
-            "webcodex-unsafe-proof-dir-{}", Uuid::new_v4()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("webcodex-unsafe-proof-dir-{}", Uuid::new_v4()));
         fs::create_dir_all(&base).unwrap();
         let shared = base.join("private");
         fs::create_dir(&shared).unwrap();
