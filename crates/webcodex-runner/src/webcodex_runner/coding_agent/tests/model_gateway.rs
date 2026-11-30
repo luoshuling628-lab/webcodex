@@ -118,6 +118,30 @@ fn model_gateway_adapter_completes_real_runner_acp_roundtrip() {
                 event.kind == CodingAgentEventKind::AgentMessage
                     && event.text.as_deref() == Some("评审结果 🌎")
             }));
+            // Actual ACP stdio + real HTTP loopback model boundary proof:
+            // hash the exact authorized prompt and untruncated model text,
+            // never rely on bounded presentation events as the evidence.
+            let entry = manager.runs.lock().unwrap().get(run).cloned().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let boundary = loop {
+                let fresh = entry.observe(None, 64, 1).unwrap();
+                if let Some(boundary) = fresh.model_boundary {
+                    break boundary;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "completed ACP roundtrip did not produce actual wire digest"
+                );
+            };
+            let expected_prompt_hash = Sha256::digest(prompt.as_bytes())
+                .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            let expected_output_hash = Sha256::digest("评审结果 🌎".as_bytes())
+                .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            assert_eq!(boundary.prompt_sha256, expected_prompt_hash);
+            assert_eq!(boundary.model_text_sha256, expected_output_hash);
+            assert_eq!(boundary.model_text_chunk_count, 1);
+            assert_eq!(boundary.model_text_bytes, "评审结果 🌎".len() as u64);
+
             let payload = server.join().unwrap();
             assert_eq!(payload["model"], "local-review-model");
             assert_eq!(payload["stream"], true);
