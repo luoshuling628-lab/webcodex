@@ -1069,6 +1069,53 @@ impl ToolRuntime {
                     }
                 };
                 observation.run = merged.snapshot;
+                // Actual ACP stdin/stdout boundary, not a model self-report:
+                // the Server independently checks the digest of the exact
+                // prompt it authorized before asking the existing private
+                // signer to mint a TRANSPORT-ONLY (non-admission) receipt.
+                if let Some(wire) = observation.model_boundary.as_ref() {
+                    let server_bound = self.coding_agent_runs.get(&run_id).await;
+                    let origin_matches = server_bound.as_ref().is_some_and(|bound| {
+                        bound.expected_prompt_sha256.as_deref()
+                            == Some(wire.prompt_sha256.as_str())
+                            && bound.runner_instance_id == client.runner_instance_id
+                            && bound.snapshot.state == CodingAgentRunState::Completed
+                            && bound.snapshot.execution_state == CodingAgentExecutionState::Completed
+                    });
+                    if !origin_matches {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            "ACP model wire observation unbound to Server-authorized prompt; do not sign"
+                        );
+                    } else {
+                        let verified = super::host_proof::VerifiedAcpTransport {
+                            run_id: run_id.clone(),
+                            project: observation.run.runtime_project_id.clone(),
+                            provider_id: observation.run.provider_id.clone(),
+                            runner_instance_id: client.runner_instance_id.clone(),
+                            prompt_sha256: wire.prompt_sha256.clone(),
+                            model_text_sha256: wire.model_text_sha256.clone(),
+                            chunk_count: wire.model_text_chunk_count,
+                            text_bytes: wire.model_text_bytes,
+                        };
+                        match super::host_proof::HostProofLedger::from_server_environment() {
+                            Ok(ledger) => match ledger.issue_verified_acp_transport(&verified) {
+                                Ok(reference) => tracing::info!(
+                                    run_id = %run_id, receipt_ref = %reference,
+                                    "Host ACP transport-only receipt durably signed (not Skill proof)"
+                                ),
+                                Err(error) => tracing::warn!(
+                                    run_id = %run_id, error = %error,
+                                    "Host ACP transport receipt not committed"
+                                ),
+                            },
+                            Err(error) => tracing::debug!(
+                                run_id = %run_id, error = %error,
+                                "Host ACP transport signer unconfigured; evidence not issued"
+                            ),
+                        }
+                    }
+                }
                 self.record_coding_agent_lifecycle_if_needed(&run_id).await;
                 ToolResult::ok(observe_projection(
                     observation,
