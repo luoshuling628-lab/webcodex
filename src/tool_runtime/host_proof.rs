@@ -408,7 +408,8 @@ impl HostProofLedger {
         let secret = std::env::var("WEBCODEX_HOST_PROOF_HMAC_B64")
             .map_err(|_| "HOST_PROOF_SIGNER_NOT_CONFIGURED")?;
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(secret).map_err(|_| "HOST_PROOF_SIGNER_INVALID")?;
+            .decode(secret)
+            .map_err(|_| "HOST_PROOF_SIGNER_INVALID")?;
         let key: [u8; 32] = bytes.try_into().map_err(|_| "HOST_PROOF_SIGNER_INVALID")?;
         Ok(Self::new(directory, key))
     }
@@ -436,7 +437,8 @@ impl HostProofLedger {
             format!(
                 "ruoshui.host.acp-transport.ref.v1\0{}\0{}",
                 observed.run_id, observed.prompt_sha256
-            ).as_bytes(),
+            )
+            .as_bytes(),
         );
         if let Some(existing) = self.read(&reference)? {
             let claim = &existing["claim"];
@@ -506,8 +508,10 @@ impl HostProofLedger {
             }
             Err(_) => return Err("HOST_ACP_PRIVATE_WRITE_FAILED".into()),
         };
-        file.write_all(&bytes).map_err(|_| "HOST_ACP_PRIVATE_WRITE_FAILED")?;
-        file.sync_all().map_err(|_| "HOST_ACP_PRIVATE_SYNC_FAILED")?;
+        file.write_all(&bytes)
+            .map_err(|_| "HOST_ACP_PRIVATE_WRITE_FAILED")?;
+        file.sync_all()
+            .map_err(|_| "HOST_ACP_PRIVATE_SYNC_FAILED")?;
         Ok(reference)
     }
 }
@@ -553,7 +557,10 @@ mod tests {
         let receipt = ledger.issue_verified_acp_transport(&fact).unwrap();
         assert_eq!(ledger.issue_verified_acp_transport(&fact).unwrap(), receipt);
         let value = ledger.read(&receipt).unwrap().unwrap();
-        assert_eq!(value["claim"]["event_kind"], "acp_model_transport_completed");
+        assert_eq!(
+            value["claim"]["event_kind"],
+            "acp_model_transport_completed"
+        );
         assert_eq!(value["claim"]["runtime_admission_authority"], false);
         assert_eq!(value["claim"]["skill_semantic_consumption_verified"], false);
         assert_eq!(value["claim"]["new_chat_auto_dispatch_verified"], false);
@@ -564,11 +571,14 @@ mod tests {
             ledger.issue_verified_acp_transport(&changed).unwrap_err(),
             "HOST_ACP_TRANSPORT_REPLAY_CONFLICT"
         );
-        let mut tampered: Value = serde_json::from_slice(
-            &fs::read(ledger.path_for(&receipt).unwrap()).unwrap()
-        ).unwrap();
+        let mut tampered: Value =
+            serde_json::from_slice(&fs::read(ledger.path_for(&receipt).unwrap()).unwrap()).unwrap();
         tampered["claim"]["skill_semantic_consumption_verified"] = json!(true);
-        fs::write(ledger.path_for(&receipt).unwrap(), serde_json::to_vec(&tampered).unwrap()).unwrap();
+        fs::write(
+            ledger.path_for(&receipt).unwrap(),
+            serde_json::to_vec(&tampered).unwrap(),
+        )
+        .unwrap();
         assert!(ledger.read(&receipt).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
