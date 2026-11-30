@@ -534,8 +534,7 @@ mod durability_tests {
             ),
             Err("managed_reclaim_source_fingerprint_mismatch")
         );
-        managed.managed_source_root_fingerprint =
-            Some(project_root_fingerprint(&canonical_source));
+        managed.managed_source_root_fingerprint = Some(project_root_fingerprint(&canonical_source));
         managed.registration_incarnation = Some("not-a-uuid".to_owned());
         assert_eq!(
             super::managed_worktree::managed_worktree_reclaim_lineage_gate(
