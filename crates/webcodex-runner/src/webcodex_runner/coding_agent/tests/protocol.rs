@@ -356,6 +356,33 @@ fn event_ring_capacity_and_continuation_are_bounded() {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     assert_eq!(raw_boundary.model_text_sha256, digest);
+    let completed_snapshot = entry.snapshot();
+    let mut before_commit = completed_snapshot.clone();
+    before_commit.state = CodingAgentRunState::Running;
+    before_commit.execution_state = CodingAgentExecutionState::Started;
+    before_commit.terminal = None;
+    let staged = RunEntry::new(before_commit);
+    staged.publish_model_boundary(raw_boundary.clone());
+    assert!(
+        staged.observe(None, 32, 0).unwrap().model_boundary.is_none(),
+        "staged ACP text must remain hidden until completed terminal is published"
+    );
+    staged.publish_terminal(
+        completed_snapshot,
+        CodingAgentEvent {
+            sequence: 0,
+            kind: CodingAgentEventKind::Terminal,
+            text: None,
+            label: Some("end_turn".to_string()),
+            status: Some("completed".to_string()),
+            usage: None,
+        },
+    );
+    assert_eq!(
+        staged.observe(None, 32, 0).unwrap().model_boundary,
+        Some(raw_boundary),
+        "first completed Observe must include the already-staged model bytes"
+    );
     let second = entry.observe(Some(first.next_sequence), 32, 0).unwrap();
     assert!(second.run.state.terminal());
     assert!(!second.events.is_empty());
