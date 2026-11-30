@@ -141,6 +141,7 @@ fn model_gateway_adapter_completes_real_runner_acp_roundtrip() {
             assert_eq!(boundary.model_text_sha256, expected_output_hash);
             assert_eq!(boundary.model_text_chunk_count, 1);
             assert_eq!(boundary.model_text_bytes, "评审结果 🌎".len() as u64);
+            assert_eq!(boundary.complete_model_text.as_deref(), Some("评审结果 🌎"));
 
             let payload = server.join().unwrap();
             assert_eq!(payload["model"], "local-review-model");
