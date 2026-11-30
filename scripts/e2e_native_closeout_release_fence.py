@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Real isolated Server + Runner negative closeout E2E across both restarts.
 
-This intentionally cannot claim positive native removal while the production
-Runner release gate is disabled. No production credentials, paths, or process
-are touched; every Project and process is created under TemporaryDirectory.
+This defaults to negative release-fence validation. The explicit
+--positive-test-only mode accepts separately compiled experimental test binaries
+with isolated release gates. It never changes source flags or authorizes
+production release. No existing user credentials, paths, or processes are
+touched; every Project and process is created under TemporaryDirectory.
 """
 from __future__ import annotations
 
@@ -12,6 +14,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from urllib.error import HTTPError
 from urllib.request import Request
 
@@ -230,14 +233,156 @@ class CloseoutFenceSmoke(Acceptance):
         print("PASS: independent Runner restart retained the unique file and delete gate")
 
 
+    def probe_positive_experimental(self) -> None:
+        """Exercise real positive Server -> Runner dispatch ONLY in disposable fixtures.
+
+        The caller must explicitly provide *test-variant* binaries with both
+        release gates enabled outside the candidate Git tree. This method never
+        enables the gates itself. It must not be cited as production admission.
+        """
+        self.prepare()
+        before = self.git(self.project_dir, "worktree", "list", "--porcelain")
+
+        def call(name: str, params: dict) -> dict:
+            result = self.post("/api/tools/call",
+                               {"tool": name, "params": params}, self.bootstrap)
+            check(result.get("success") is True, f"{name}: {result}")
+            return result["output"]
+
+        def worktree_roots(porcelain: str) -> set[str]:
+            return {line.removeprefix("worktree ") for line in porcelain.splitlines()
+                    if line.startswith("worktree ")}
+
+        # Runner may still be reconciling after fixture restart. Retry only
+        # explicit no-effect errors, checking Git membership has not changed.
+        managed = None
+        for _ in range(30):
+            result = self.post("/api/tools/call", {
+                "tool": "work_on_project",
+                "params": {
+                    "project": self.project, "mode": "worktree",
+                    "base_ref": "HEAD",
+                    "instruction": "disposable native closeout positive test fixture",
+                },
+            }, self.bootstrap)
+            if result.get("success") is True:
+                managed = result["output"]
+                break
+            error = result.get("output", {})
+            check(error.get("error_kind") in ("unknown_project", "agent_unavailable")
+                  or error.get("error_code") == "agent_unavailable",
+                  f"unexpected project creation error: {result}")
+            check(self.git(self.project_dir, "worktree", "list", "--porcelain") == before,
+                  "ambiguous worktree effect while Runner was unavailable")
+            time.sleep(0.5)
+        check(managed is not None, "fixture Runner did not become ready")
+        check(managed.get("worktree", {}).get("managed") is True,
+              "fixture did not create a managed worktree")
+        child_project = managed.get("resolved_project")
+        check(isinstance(child_project, str) and
+              child_project.startswith("agent:local-agent-runner:"),
+              "fixture child runtime Project not verified")
+        child_id = child_project.rsplit(":", 1)[-1]
+
+        after = self.git(self.project_dir, "worktree", "list", "--porcelain")
+        children = worktree_roots(after) - worktree_roots(before)
+        check(len(children) == 1, "expected exactly one new managed fixture worktree")
+        child = Path(next(iter(children))).resolve()
+        check(child.is_relative_to(self.root.resolve()),
+              "refuse to operate on a worktree outside the disposable fixture")
+        check(not self.git(child, "status", "--porcelain=v1", "--untracked-files=all"),
+              "positive fixture child has untracked or tracked mutations")
+        check(not self.git(child, "ls-files", "--others", "--ignored",
+                           "--exclude-standard"),
+              "positive fixture child contains ignored data")
+
+        # Reconcile the actual Runner inventory before the close event;
+        # stale source-only inventory cannot prove the child identity.
+        child_seen = False
+        for _ in range(30):
+            listed = self.post("/api/tools/call",
+                               {"tool": "list_projects", "params": {}}, self.bootstrap)
+            projects = listed.get("output", {}).get("projects", [])
+            child_seen = any(p.get("id") == child_project
+                             and p.get("connected") is True
+                             and p.get("agent_status") == "online"
+                             and isinstance(p.get("revision"), str)
+                             for p in projects)
+            if child_seen:
+                break
+            time.sleep(0.5)
+        check(child_seen, "Runner never confirmed exact managed child inventory")
+
+        closed = call("close_session", {"session_id": managed["session_id"]})
+        check(closed.get("lifecycle") == "closed"
+              and closed.get("already_closed") is False,
+              "managed child Session close did not durably complete")
+        records = list((self.root / "projects").glob(".native-closeout-*.json"))
+        check(len(records) == 1,
+              "expected one durable Runner terminal journal after close")
+        record = json.loads(records[0].read_text(encoding="utf-8"))
+
+        def normalized(path: str | Path) -> str:
+            # Windows Git uses forward slashes; Runner uses extended-length
+            # paths. Compare normalized target identities, never raw strings.
+            extended = chr(92) * 2 + "?" + chr(92)
+            return os.path.normcase(os.path.normpath(str(path).removeprefix(extended)))
+
+        check(record.get("project_id") == child_id
+              and record.get("phase") == "unregistered"
+              and normalized(record.get("worktree_root", "")) == normalized(child)
+              and record.get("expected_remote_ref") == "refs/heads/main",
+              "Runner terminal receipt does not match exact disposable child")
+        check(not child.exists(), "native closeout left the fixture child on disk")
+        check(self.git(self.project_dir, "worktree", "list", "--porcelain") == before,
+              "Git still advertises the disposable managed worktree")
+        check(not (self.root / "projects" / f"{child_id}.toml").exists(),
+              "Runner did not CAS-unregister the exact child Project")
+        check(self.git(self.project_dir, "ls-remote", "--refs", "--heads", "origin"),
+              "source recovery branch disappeared")
+        print("PASS: experimental positive Server->Runner Git remove/CAS/journal")
+
+        replay = call("close_session", {"session_id": managed["session_id"]})
+        check(replay.get("already_closed") is True,
+              "replayed managed Session close was not idempotent")
+        check(len(list((self.root / "projects").glob(".native-closeout-*.json"))) == 1,
+              "replayed close fabricated another Runner transaction")
+        print("PASS: experimental positive Session close replay is idempotent")
+
+        stop(self.server)
+        self.server = None
+        self.start_server()
+        self.wait_ready(self.project, self.owner)
+        check(not child.exists()
+              and len(list((self.root / "projects").glob(
+                  ".native-closeout-*.json"))) == 1,
+              "Server restart lost positive terminal state")
+        print("PASS: experimental positive Server restart retains transaction")
+
+        stop(self.runner)
+        self.runner = self.launch("webcodex-runner", [
+            "--config", str(self.root / "runner.toml")], self.env)
+        self.wait_ready(self.project, self.owner)
+        check(not child.exists()
+              and self.git(self.project_dir, "worktree", "list", "--porcelain") == before,
+              "Runner restart resurrected removed managed worktree")
+        print("PASS: experimental positive Runner restart retains transaction")
+
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
+    parser.add_argument("--positive-test-only", action="store_true",
+                        help="requires explicitly isolated gate-enabled test binaries")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="native-closeout-cross-process-") as root:
         smoke = CloseoutFenceSmoke(args.bin_dir.resolve(), Path(root))
         try:
-            smoke.probe()
+            if args.positive_test_only:
+                smoke.probe_positive_experimental()
+            else:
+                smoke.probe()
         finally:
             smoke.close()
 
