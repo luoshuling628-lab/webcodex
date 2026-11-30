@@ -1035,6 +1035,40 @@ impl ToolRuntime {
                         return agent_task_error(error, RecoveryKind::Reconcile);
                     }
                 }
+                // The durable AgentTask binding precedes Runner dispatch. A lost
+                // start response must not force the caller to manually discover
+                // whether the exact Run reached the provider. Observe that same
+                // binding once; never mint a new idempotency key or prompt.
+                if failure.certainty == CodingAgentStartCertainty::OutcomeUnknown {
+                    let observed = self
+                        .reconcile_agent_task_coding_run(auth, task_id.clone(), attempt_id.clone())
+                        .await;
+                    if observed.success {
+                        match observed.output["execution_status"].as_str() {
+                            Some("active" | "waiting_permission" | "terminal") => {
+                                return observed;
+                            }
+                            _ => {
+                                let mut result =
+                                    coding_run_failure_result(&task_id, &attempt_id, failure);
+                                if let Some(output) = result.output.as_object_mut() {
+                                    output.insert(
+                                        "durable_dispatch_state".to_string(),
+                                        observed.output["dispatch_state"].clone(),
+                                    );
+                                    output.insert(
+                                        "durable_execution_status".to_string(),
+                                        observed.output["execution_status"].clone(),
+                                    );
+                                    output.insert("durable_reconciled".to_string(), json!(true));
+                                }
+                                return result;
+                            }
+                        }
+                    }
+                    // A failed readback is not evidence that the Run never
+                    // started. Preserve the original uncertain outcome.
+                }
                 coding_run_failure_result(&task_id, &attempt_id, failure)
             }
         }

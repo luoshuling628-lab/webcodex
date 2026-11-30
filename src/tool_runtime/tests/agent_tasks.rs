@@ -1123,3 +1123,152 @@ fn foreign_runtime_task_ids_are_existence_hidden_and_project_reference_grants_no
         ToolRisk::ProjectWrite | ToolRisk::JobRun
     ));
 }
+
+#[tokio::test]
+async fn coding_run_lost_start_waiter_reconciles_durable_identity_without_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("agent-task-unknown-start.db");
+    let db = Arc::new(crate::db::Database::open(&db_path).unwrap());
+    let runtime = runtime_with_agent_task_db(db.clone());
+    let client_id = "unknown-start-task-runner";
+    let instance_id = "unknown-start-task-instance";
+    let project_id = "unknown-start-task-project";
+    let auth = auth_context(Some("unknown-start-owner"), false);
+    let project = register_coding_agent_task_runner(
+        &runtime,
+        client_id,
+        instance_id,
+        "unknown-start-owner",
+        project_id,
+        temp.path(),
+        CodingAgentRunInventory::default(),
+    )
+    .await;
+    let agent = runtime.create_agent_identity(
+        Some(&auth),
+        webcodex_tool_contracts::CreateAgentIdentityInput {
+            handle: "unknown-start-agent".to_string(),
+            display_name: "Unknown Start Agent".to_string(),
+            description: None,
+            specialty_labels: Vec::new(),
+            idempotency_key: "unknown-start-agent-create".to_string(),
+        },
+    );
+    assert!(agent.success, "{:?}", agent.output);
+    let assignee = agent.output["agent"]["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task = runtime.create_agent_task(
+        Some(&auth),
+        "Unknown Start Task".to_string(),
+        "Only a synthetic timeout test; no model output is claimed.".to_string(),
+        Some(assignee.clone()),
+        None,
+        None,
+        Some(project.clone()),
+        "unknown-start-task-create".to_string(),
+    );
+    assert!(task.success, "{:?}", task.output);
+    let task_id = task.output["task"]["summary"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let attempt = runtime.start_agent_task_attempt(
+        Some(&auth),
+        task_id.clone(),
+        assignee.clone(),
+        "unknown-start-attempt".to_string(),
+    );
+    assert!(attempt.success, "{:?}", attempt.output);
+    let attempt_id = attempt.output["attempt"]["attempt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fence = attempt.output["attempt_fence"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut start_task = tokio::spawn({
+        let runtime = runtime.clone();
+        let auth = auth.clone();
+        let project = project.clone();
+        let task_id = task_id.clone();
+        let attempt_id = attempt_id.clone();
+        async move {
+            runtime
+                .start_agent_task_coding_run(
+                    Some(&auth),
+                    project,
+                    task_id,
+                    attempt_id,
+                    assignee,
+                    fence,
+                    1,
+                    "codex".to_string(),
+                    None,
+                    Some(110),
+                )
+                .await
+        }
+    });
+    let request = tokio::select! {
+        result = &mut start_task => {
+            panic!("start returned before dispatch: {:?}", result);
+        }
+        request = wait_for_runner_request_for_instance(&runtime, client_id, instance_id) => request,
+    };
+    let run_id = match request.coding_agent.as_ref().expect("typed start") {
+        CodingAgentRequest::Start(start) => start.run_id.clone(),
+        other => panic!("unexpected request: {other:?}"),
+    };
+    // At this point the fake Runner has taken the exact request, but deliberately
+    // never returns a response. The Server's real 32s waiter must expire.
+    let result = tokio::time::timeout(std::time::Duration::from_secs(43), start_task)
+        .await
+        .expect("bounded Server waiter must return")
+        .unwrap();
+    assert!(!result.success, "{:?}", result.output);
+    assert_eq!(
+        result.output["error_kind"],
+        "coding_agent_start_outcome_unknown"
+    );
+    assert_eq!(result.output["run_id"], run_id);
+    assert_eq!(result.output["durable_reconciled"], true);
+    assert_eq!(result.output["durable_dispatch_state"], "outcome_unknown");
+    assert_eq!(result.output["durable_execution_status"], "outcome_unknown");
+    drop(runtime);
+    drop(db);
+
+    let reopened_db = Arc::new(crate::db::Database::open(&db_path).unwrap());
+    let fresh_runtime = runtime_with_agent_task_db(reopened_db);
+    let registered = register_coding_agent_task_runner(
+        &fresh_runtime,
+        client_id,
+        instance_id,
+        "unknown-start-owner",
+        project_id,
+        temp.path(),
+        CodingAgentRunInventory::default(),
+    )
+    .await;
+    assert_eq!(registered, project);
+    let persisted = fresh_runtime
+        .reconcile_agent_task_coding_run(Some(&auth), task_id.clone(), attempt_id.clone())
+        .await;
+    assert!(persisted.success, "{:?}", persisted.output);
+    assert_eq!(persisted.output["run_id"], run_id);
+    assert_eq!(persisted.output["execution_status"], "outcome_unknown");
+    assert_eq!(persisted.output["execution_recovery"], "reconcile");
+    let foreign = auth_context(Some("unknown-start-foreign-owner"), false);
+    let denied = fresh_runtime
+        .reconcile_agent_task_coding_run(Some(&foreign), task_id, attempt_id)
+        .await;
+    assert!(!denied.success, "cross-owner cannot read the durable Run");
+    assert!(
+        probe_agent_request_for_instance(&fresh_runtime, client_id, instance_id)
+            .await
+            .is_none(),
+        "recovering one uncertain Run must never enqueue a second prompt"
+    );
+}
