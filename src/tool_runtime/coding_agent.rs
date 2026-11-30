@@ -1098,6 +1098,10 @@ impl ToolRuntime {
                             run_id = %run_id,
                             "ACP model wire observation unbound to Server-authorized prompt; do not sign"
                         );
+                        // A successful Runner-supplied digest without exact
+                        // Server prompt provenance is not safe to expose as
+                        // complete authenticated model output.
+                        observation.model_boundary = None;
                     } else {
                         let verified = super::host_proof::VerifiedAcpTransport {
                             run_id: run_id.clone(),
@@ -2378,7 +2382,7 @@ fn observe_projection(
         .iter()
         .map(event_projection)
         .collect::<Vec<_>>();
-    json!({
+    let mut result = json!({
         "run_id": run.run_id,
         "project": run.runtime_project_id,
         "provider_id": run.provider_id,
@@ -2390,7 +2394,20 @@ fn observe_projection(
         "history_lost": observation.history_lost || reset,
         "first_retained_sequence": observation.first_retained_sequence,
         "terminal": terminal_projection(run),
-    })
+    });
+    // The event ring may evict the earliest model tokens even if the final
+    // state is Completed. Deliver the independently validated *entire*
+    // terminal text from the same ACP stream. Never synthesize it from
+    // bounded display events or return a truncated body as complete.
+    if let Some(boundary) = observation.model_boundary.as_ref() {
+        if let Some(full_text) = boundary.complete_model_text.as_deref() {
+            result["complete_model_text"] = json!(full_text);
+            result["complete_model_text_sha256"] = json!(boundary.model_text_sha256);
+            result["complete_model_text_bytes"] = json!(boundary.model_text_bytes);
+            result["complete_model_text_source"] = json!("ACP_RAW_WIRE_VERIFIED_BY_HOST");
+        }
+    }
+    result
 }
 
 fn event_projection(event: &CodingAgentEvent) -> Value {
