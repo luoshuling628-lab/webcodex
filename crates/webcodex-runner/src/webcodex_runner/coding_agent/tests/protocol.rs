@@ -364,7 +364,11 @@ fn event_ring_capacity_and_continuation_are_bounded() {
     let staged = RunEntry::new(before_commit);
     staged.publish_model_boundary(raw_boundary.clone());
     assert!(
-        staged.observe(None, 32, 0).unwrap().model_boundary.is_none(),
+        staged
+            .observe(None, 32, 0)
+            .unwrap()
+            .model_boundary
+            .is_none(),
         "staged ACP text must remain hidden until completed terminal is published"
     );
     staged.publish_terminal(
