@@ -254,7 +254,7 @@ class RuntimeInstallerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(canonical, old)
 
-    def test_complete_32_checksum_bundle_and_frozen_full_reader_view(self):
+    def test_complete_windows_linux_checksum_bundle_and_frozen_full_reader_view(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             version = old_bundle.VERSION
@@ -285,17 +285,17 @@ class RuntimeInstallerTests(unittest.TestCase):
             build["runtime_manifest"] = {"filename": "webcodex-release-manifest.json", "sha256": metadata.sha256(root / "webcodex-release-manifest.json")}
             (root / "release-build.json").write_text(json.dumps(build))
             names = {path.name for path in root.iterdir()} - {"SHA256SUMS", "release-build.json", "linux-x64-elf.txt", "linux-arm64-elf.txt"}
-            self.assertEqual(len(names), 32)
+            self.assertEqual(len(names), 25)
             sums = "".join(f"{metadata.sha256(root / name)}  {name}\n" for name in sorted(names))
             (root / "SHA256SUMS").write_text(sums)
             verify = lambda: collector.verify_bundle_directory(root, repo=REPO, run_id=old_bundle.RUN_ID, expected_source_sha=SOURCE, expected_tag=f"v{version}", artifact_name=f"{stem}-bundle", require_unified_installers=True, require_runtime_installers=True)
             self.assertEqual(len(verify()["installer_artifacts"]), 12)
             parsed = public.parse_sha256sums(sums, version, runtime_manifest=True, unified_installers=True, runtime_installers=True)
-            self.assertEqual(len(parsed), 32)
-            # The retained old parser continues seeing exactly six three-binary
-            # archives and eight Full installers, with no new fields or targets.
+            self.assertEqual(len(parsed), 25)
+            # The retained Full parser keeps exact four-platform three-binary
+            # archive and six-installer contracts, with no unlisted targets.
             public.validate_public_manifest(legacy, version)
-            self.assertEqual(len(public.validate_public_installers(legacy, version)), 8)
+            self.assertEqual(len(public.validate_public_installers(legacy, version)), 6)
             for extra in ("extra.sha256", "provenance.json", "supplemental.dmg"):
                 with self.assertRaises(public.VerificationError):
                     public.parse_sha256sums(sums + f"{'a' * 64}  {extra}\n", version, runtime_manifest=True, unified_installers=True, runtime_installers=True)
@@ -346,10 +346,10 @@ class RuntimeInstallerTests(unittest.TestCase):
             canonical = json.loads((output / "manifest-v2.json").read_text())
             legacy = json.loads((output / "manifest.json").read_text())
             self.assertEqual(len(canonical["installers"]), 12)
-            self.assertEqual(len(legacy["installers"]), 8)
+            self.assertEqual(len(legacy["installers"]), 6)
             self.assertEqual((output / "manifest.json").read_bytes(), contract.encode(contract.legacy_projection(canonical)).encode())
             # The existing contract generator appends exactly one record.
-            self.assertEqual(len((output / "SHA256SUMS").read_text().splitlines()), 31)
+            self.assertEqual(len((output / "SHA256SUMS").read_text().splitlines()), 24)
             changed = artifact / contract.source_filename(VERSION, "linux-x64")
             value = json.loads(changed.read_text()); value["artifacts"]["webcodex"]["sha256"] = "0" * 64
             changed.write_text(json.dumps(value))
