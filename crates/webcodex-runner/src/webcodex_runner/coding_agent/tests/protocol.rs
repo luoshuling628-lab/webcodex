@@ -319,6 +319,15 @@ fn event_ring_capacity_and_continuation_are_bounded() {
     assert!(first.has_more);
     assert_eq!(first.events.len(), 32);
     assert!(first.first_retained_sequence > 1);
+    let initial_without_cursor = entry.observe(None, 32, 0).unwrap();
+    assert!(
+        initial_without_cursor.history_lost,
+        "a no-cursor first read must report already-evicted early model events"
+    );
+    assert_eq!(
+        initial_without_cursor.first_retained_sequence,
+        first.first_retained_sequence
+    );
     let second = entry.observe(Some(first.next_sequence), 32, 0).unwrap();
     assert!(second.run.state.terminal());
     assert!(!second.events.is_empty());
