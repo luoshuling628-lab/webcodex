@@ -538,7 +538,9 @@ jobs:
 
   test-macos-core:
     needs: changes
-    if: needs.changes.outputs.needs_macos == 'true'
+    # Repository-wide macOS CI decommission: keep stable job identity, never
+    # allocate an Apple runner. Native coverage is retained by Windows/Linux.
+    if: ${{ false }}
     # Daily macOS coverage uses Apple Silicon. Intel is intentionally reserved for
     # explicit/release-time extended-native validation.
     strategy:
@@ -579,7 +581,7 @@ jobs:
 
   test-macos-desktop:
     needs: changes
-    if: needs.changes.outputs.needs_macos_desktop == 'true'
+    if: ${{ false }}
     # Keep the common Apple-Silicon Desktop package validation path-aware. The
     # corresponding Intel DMG build/smoke lives in extended-native CI.
     strategy:
@@ -721,8 +723,10 @@ jobs:
         env:
           CONTRACT_RESULT: ${{ needs.contract.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
-          NEEDS_CORE: ${{ needs.changes.outputs.needs_macos }}
-          NEEDS_DESKTOP: ${{ needs.changes.outputs.needs_macos_desktop }}
+          # Entire repository no longer requires macOS for any PR, push or release.
+          # Treat an unexpected Mac execution as a policy error, not as success.
+          NEEDS_CORE: 'false'
+          NEEDS_DESKTOP: 'false'
           CORE_RESULT: ${{ needs.test-macos-core.result }}
           DESKTOP_RESULT: ${{ needs.test-macos-desktop.result }}
         run: |
