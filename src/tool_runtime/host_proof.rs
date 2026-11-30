@@ -246,7 +246,7 @@ impl HostProofLedger {
         // Stable, key-bound identity is an immutable per-run idempotency fence.
         // A second attempt for the same signed model run hits create_new=false.
         let seed = format!(
-            "ruoshui.host.receipt.ref.v1\\0{}\\0{}\\0{}",
+            "ruoshui.host.receipt.ref.v1\0{}\0{}\0{}",
             event.kind.as_str(), event.request_id, event.model_run_id
         );
         let reference = mac_sha256(&self.key, seed.as_bytes());
@@ -344,7 +344,9 @@ mod tests {
     fn signed_topic_and_dependent_opportunity_are_immutable_and_replayable() {
         let dir = std::env::temp_dir().join(format!("webcodex-host-proof-{}", Uuid::new_v4()));
         let ledger = HostProofLedger::new(dir.clone(), [3_u8; 32]);
-        let topic = ledger.issue_from_host_observation(&fixture(HostModelEventKind::S03TopicExecution)).unwrap();
+        let topic_event = fixture(HostModelEventKind::S03TopicExecution);
+        let topic = ledger.issue_from_host_observation(&topic_event).unwrap();
+        assert!(ledger.issue_from_host_observation(&topic_event).is_err());
         let mut opportunity = fixture(HostModelEventKind::S03OpportunityExecution);
         opportunity.parent_receipt_ref = Some(topic.clone());
         opportunity.s04_human_gate = Some("PENDING_USER_CONFIRMATION".into());
