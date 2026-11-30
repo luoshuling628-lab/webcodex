@@ -398,6 +398,8 @@ jobs:
 
   macos:
     needs: prepare
+    # No macOS release runner or assets are allowed in repository-wide builds.
+    if: ${{ false }}
     strategy:
       fail-fast: false
       matrix:
@@ -1061,7 +1063,7 @@ jobs:
           compression-level: 0
 
   unified-native:
-    needs: [prepare, linux, macos]
+    needs: [prepare, linux]
     if: inputs.include_unified_installers
     strategy:
       fail-fast: false
@@ -1075,14 +1077,6 @@ jobs:
             runner: ubuntu-24.04-arm
             os: linux
             arch: aarch64
-          - platform: darwin-arm64
-            runner: macos-15
-            os: macos
-            arch: arm64
-          - platform: darwin-x64
-            runner: macos-15-intel
-            os: macos
-            arch: x86_64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
@@ -1326,12 +1320,11 @@ jobs:
           fi
 
   assemble:
-    needs: [prepare, linux, macos, windows, unified-native, runtime-native]
+    needs: [prepare, linux, windows, unified-native, runtime-native]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
       needs.linux.result == 'success' &&
-      needs.macos.result == 'success' &&
       needs.windows.result == 'success' &&
       (!inputs.include_unified_installers || needs.unified-native.result == 'success') &&
       (!inputs.include_runtime_installers || needs.runtime-native.result == 'success')
