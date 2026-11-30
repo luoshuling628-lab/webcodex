@@ -2568,6 +2568,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_prompt_digest_is_independent_of_runner_and_cannot_be_overridden() {
+        let state = CodingAgentServerState::default();
+        let client = test_shell_client();
+        let run_id = "wc_agent_run_authorized_prompt_sha";
+        let now = chrono::Utc::now().timestamp();
+        let run =
+            test_server_binding(run_id.to_string(), CodingAgentRunState::Running, now).snapshot;
+        state.bind(&client, run, None).await.unwrap();
+        state.pin_authorized_prompt_hash(run_id, "exact prompt provided by Server")
+            .await.unwrap();
+        let expected = Sha256::digest(b"exact prompt provided by Server")
+            .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        assert_eq!(
+            state.get(run_id).await.unwrap().expected_prompt_sha256,
+            Some(expected)
+        );
+        assert!(state.pin_authorized_prompt_hash(run_id, "malicious changed prompt")
+            .await.is_err());
+        // A later Runner binding must not delete Server-owned provenance.
+        let later =
+            test_server_binding(run_id.to_string(), CodingAgentRunState::Running, now).snapshot;
+        state.bind(&client, later, None).await.unwrap();
+        assert!(state.get(run_id).await.unwrap().expected_prompt_sha256.is_some());
+    }
+
+    #[tokio::test]
     async fn server_run_binding_rejects_out_of_order_and_conflicting_observations() {
         let state = CodingAgentServerState::default();
         let client = test_shell_client();
