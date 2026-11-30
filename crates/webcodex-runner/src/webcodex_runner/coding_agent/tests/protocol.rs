@@ -328,6 +328,30 @@ fn event_ring_capacity_and_continuation_are_bounded() {
         initial_without_cursor.first_retained_sequence,
         first.first_retained_sequence
     );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let raw_boundary = loop {
+        let current = entry.observe(None, 32, 1).unwrap();
+        if let Some(boundary) = current.model_boundary {
+            break boundary;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "exact ACP terminal text not published after ring eviction"
+        );
+    };
+    let raw_model_text = format!(
+        "hello{}",
+        (0..300).map(|index| format!("m{index}")).collect::<String>()
+    );
+    assert_eq!(
+        raw_boundary.complete_model_text.as_deref(),
+        Some(raw_model_text.as_str())
+    );
+    assert_eq!(raw_boundary.model_text_chunk_count, 301);
+    assert_eq!(raw_boundary.model_text_bytes, raw_model_text.len() as u64);
+    let digest = Sha256::digest(raw_model_text.as_bytes())
+        .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    assert_eq!(raw_boundary.model_text_sha256, digest);
     let second = entry.observe(Some(first.next_sequence), 32, 0).unwrap();
     assert!(second.run.state.terminal());
     assert!(!second.events.is_empty());
