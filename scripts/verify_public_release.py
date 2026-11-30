@@ -413,8 +413,13 @@ def parse_sha256sums(text: str, version: str, *, runtime_manifest: bool = False,
         expected_names.update(runtime_contract.installer_filename(version, target) for target in runtime_contract.RUNTIME_TARGETS)
         expected_names.update(runtime_contract.source_filename(version, platform) for platform in ("linux-x64", "linux-arm64"))
         expected_names.add("manifest-v2.json")
-        if len(expected_names) != 32:
-            raise VerificationError("Runtime release must have exactly 32 primary checksum records")
+        expected_count = (2 * len(PLATFORMS) + len(INSTALLER_TARGETS)
+                          + len(desktop_platforms_for_version(version)) + 1
+                          + len(runtime_contract.RUNTIME_TARGETS) + 2 + 1 + 1)
+        if len(expected_names) != expected_count:
+            raise VerificationError(
+                f"Runtime release must have exactly {expected_count} primary checksum records"
+            )
     result: dict[str, str] = {}
     for raw_line in text.splitlines():
         if not raw_line:
