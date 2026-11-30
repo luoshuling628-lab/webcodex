@@ -160,7 +160,9 @@ impl RunEntry {
             return;
         }
         state.model_boundary = Some(boundary);
-        state.snapshot.observation_revision = state.snapshot.observation_revision.saturating_add(1);
+        // Transient wire evidence is not a durable Run-state transition.
+        // Never advance a persisted snapshot revision for data that will
+        // deliberately disappear after Runner restart.
         self.changed.notify_all();
     }
 
