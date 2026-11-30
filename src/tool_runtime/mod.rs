@@ -43,7 +43,7 @@ mod file_tools;
 pub(crate) mod files;
 mod git;
 #[allow(dead_code)]
-mod host_proof;
+pub(crate) mod host_proof;
 mod runner_authorization;
 mod runner_config;
 mod runner_instructions;
