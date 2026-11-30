@@ -430,6 +430,10 @@ pub(crate) struct VerifiedAcpTransport {
     pub(crate) model_text_sha256: String,
     pub(crate) chunk_count: u64,
     pub(crate) text_bytes: u64,
+    /// Full ACP stdout only when Runner, Server and SHA/byte checks prove
+    /// completeness. Stored inside the existing private immutable HMAC ledger
+    /// for cross-window recovery after the volatile Run expires.
+    pub(crate) complete_model_text: Option<String>,
 }
 
 impl HostProofLedger {
@@ -490,6 +494,23 @@ impl HostProofLedger {
             {
                 return Err("HOST_ACP_LOOKUP_CLAIM_MISMATCH".into());
             }
+            // A MAC alone authenticates the claim, but we still require
+            // content-addressed complete text. A half-written or mismatched
+            // model output must not be revived as a complete S03 result.
+            if let Some(full_text) = claim.get("complete_model_text") {
+                let raw = full_text
+                    .as_str()
+                    .ok_or("HOST_ACP_COMPLETE_MODEL_TEXT_INVALID")?
+                    .as_bytes();
+                if raw.is_empty()
+                    || raw.len() > webcodex_core::coding_agent::CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES
+                    || claim["text_bytes"].as_u64() != Some(raw.len() as u64)
+                    || claim["model_text_sha256"].as_str()
+                        != Some(hex_digest(&Sha256::digest(raw)).as_str())
+                {
+                    return Err("HOST_ACP_COMPLETE_MODEL_TEXT_INVALID".into());
+                }
+            }
         }
         Ok(receipt)
     }
@@ -509,6 +530,16 @@ impl HostProofLedger {
         {
             return Err("HOST_ACP_TRANSPORT_BOUNDARY_INVALID".into());
         }
+        if let Some(full_text) = observed.complete_model_text.as_deref() {
+            let raw = full_text.as_bytes();
+            if raw.is_empty()
+                || raw.len() > webcodex_core::coding_agent::CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES
+                || raw.len() as u64 != observed.text_bytes
+                || hex_digest(&Sha256::digest(raw)) != observed.model_text_sha256
+            {
+                return Err("HOST_ACP_COMPLETE_MODEL_TEXT_MISMATCH".into());
+            }
+        }
         let reference = mac_sha256(
             &self.key,
             format!(
@@ -526,7 +557,9 @@ impl HostProofLedger {
                 && claim["prompt_sha256"] == observed.prompt_sha256
                 && claim["model_text_sha256"] == observed.model_text_sha256
                 && claim["chunk_count"] == observed.chunk_count
-                && claim["text_bytes"] == observed.text_bytes;
+                && claim["text_bytes"] == observed.text_bytes
+                && claim.get("complete_model_text").and_then(Value::as_str)
+                    == observed.complete_model_text.as_deref();
             return if match_existing {
                 Ok(reference)
             } else {
@@ -537,7 +570,7 @@ impl HostProofLedger {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "HOST_ACP_CLOCK_INVALID")?
             .as_secs() as i64;
-        let claim = json!({
+        let mut claim = json!({
             "contract":"ruoshui.host.acp-transport.v1",
             "issuer":ISSUER,
             "identity_namespace":"ruoshui",
@@ -558,6 +591,9 @@ impl HostProofLedger {
             "text_bytes":observed.text_bytes,
             "issued_at":now
         });
+        if let Some(full_text) = observed.complete_model_text.as_deref() {
+            claim["complete_model_text"] = json!(full_text);
+        }
         let mac = mac_sha256(&self.key, &canonical_claim(&claim)?);
         let bytes = serde_json::to_vec(&json!({"claim":claim,"mac":mac}))
             .map_err(|_| "HOST_ACP_SERIALIZATION_FAILED")?;
@@ -630,6 +666,7 @@ mod tests {
             model_text_sha256: "2".repeat(64),
             chunk_count: 2,
             text_bytes: 42,
+            complete_model_text: None,
         };
         let receipt = ledger.issue_verified_acp_transport(&fact).unwrap();
         assert_eq!(ledger.issue_verified_acp_transport(&fact).unwrap(), receipt);
