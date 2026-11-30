@@ -392,8 +392,18 @@ def main() -> int:
         # The same retained bytes serve npm, the download page, and Desktop.
         # Legacy runtime-only manifests remain outside the public asset set.
         checksum_lines.append(f"{sha256(manifest_path)}  manifest.json")
-    if runtime_installers and len(checksum_lines) + 1 != 32:
-        raise SystemExit("Runtime release requires exactly 32 primary checksum records including Runtime contract")
+    if runtime_installers:
+        # Four runtime archives, six Full installers, two Windows Desktop
+        # candidates, Full/v2 manifests, two Linux Runtime sources and four
+        # Runtime installers; plus the separately assembled Runtime manifest.
+        expected_count = (2 * len(RUNTIME_PLATFORMS) + len(INSTALLER_TARGETS)
+                          + len(desktop_platforms_for_version(version)) + 1
+                          + 2 + len(runtime_contract.RUNTIME_TARGETS) + 1 + 1)
+        if len(checksum_lines) + 1 != expected_count:
+            raise SystemExit(
+                f"Runtime release requires exactly {expected_count} primary "
+                "checksum records including Runtime contract"
+            )
     atomic_write(args.output_dir / "SHA256SUMS", "\n".join(checksum_lines) + "\n")
 
     print(f"release metadata prepared for {version}")
