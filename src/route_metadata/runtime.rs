@@ -1,8 +1,8 @@
 use super::RouteAuth::AuthMiddleware;
 use super::{route, AuditClass::*, RouteId::*, RouteMethod::*, RouteSpec, RouteSurface::*};
 use webcodex_core::authority::{
-    OAuthBodyAwarePolicy, OAuthRouteScopePolicy::*, SCOPE_ADMIN, SCOPE_PROJECT_WRITE, SCOPE_RUNNER_MANAGE,
-    SCOPE_RUNTIME_READ,
+    OAuthBodyAwarePolicy, OAuthRouteScopePolicy::*, SCOPE_ADMIN, SCOPE_PROJECT_WRITE,
+    SCOPE_RUNNER_MANAGE, SCOPE_RUNTIME_READ,
 };
 
 pub(super) const ROUTES: &[RouteSpec] = &[
