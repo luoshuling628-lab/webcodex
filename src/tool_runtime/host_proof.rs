@@ -503,7 +503,8 @@ impl HostProofLedger {
                     .ok_or("HOST_ACP_COMPLETE_MODEL_TEXT_INVALID")?
                     .as_bytes();
                 if raw.is_empty()
-                    || raw.len() > webcodex_core::coding_agent::CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES
+                    || raw.len()
+                        > webcodex_core::coding_agent::CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES
                     || claim["text_bytes"].as_u64() != Some(raw.len() as u64)
                     || claim["model_text_sha256"].as_str()
                         != Some(hex_digest(&Sha256::digest(raw)).as_str())
@@ -533,7 +534,8 @@ impl HostProofLedger {
         if let Some(full_text) = observed.complete_model_text.as_deref() {
             let raw = full_text.as_bytes();
             if raw.is_empty()
-                || raw.len() > webcodex_core::coding_agent::CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES
+                || raw.len()
+                    > webcodex_core::coding_agent::CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES
                 || raw.len() as u64 != observed.text_bytes
                 || hex_digest(&Sha256::digest(raw)) != observed.model_text_sha256
             {
@@ -740,7 +742,10 @@ mod tests {
             .unwrap();
         assert_eq!(recovered["claim"]["receipt_ref"], ref_id);
         assert_eq!(recovered["claim"]["complete_model_text"], exact_text);
-        assert_eq!(recovered["claim"]["skill_semantic_consumption_verified"], false);
+        assert_eq!(
+            recovered["claim"]["skill_semantic_consumption_verified"],
+            false
+        );
         let mut wrong = observed.clone();
         wrong.complete_model_text = Some("changed".into());
         assert_eq!(
