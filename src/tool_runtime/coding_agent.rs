@@ -59,6 +59,9 @@ pub(crate) struct ServerRunBinding {
     provider_instance_id: String,
     recording_session_id: Option<String>,
     recorded_lifecycle_mask: u8,
+    /// Server-computed digest of the exact authorized ACP prompt. A Runner
+    /// observation without this Server-side binding has NO proof authority.
+    expected_prompt_sha256: Option<String>,
     snapshot: CodingAgentRunSnapshot,
 }
 
@@ -159,6 +162,15 @@ fn merge_server_run_binding_locked(
         return Ok(incoming);
     };
 
+    if existing.expected_prompt_sha256.is_some()
+        && incoming.expected_prompt_sha256.is_some()
+        && existing.expected_prompt_sha256 != incoming.expected_prompt_sha256
+    {
+        return Err("coding-agent ACP prompt origin digest conflict".into());
+    }
+    incoming.expected_prompt_sha256 = incoming
+        .expected_prompt_sha256
+        .or_else(|| existing.expected_prompt_sha256.clone());
     let disposition = merge_coding_agent_run_snapshot(&existing.snapshot, &incoming.snapshot)?;
     match disposition {
         CodingAgentObservationMerge::Stale | CodingAgentObservationMerge::ExactReplay => {
@@ -233,11 +245,28 @@ impl CodingAgentServerState {
             provider_instance_id: run.provider_instance_id.clone(),
             recording_session_id,
             recorded_lifecycle_mask: 0,
+            expected_prompt_sha256: None,
             snapshot: run,
         };
         let mut runs = self.runs.lock().await;
         prune_server_runs_locked(&mut runs, Utc::now().timestamp());
         merge_server_run_binding_locked(&mut runs, incoming)
+    }
+
+    async fn pin_authorized_prompt_hash(
+        &self,
+        run_id: &str,
+        authorized_prompt: &str,
+    ) -> Result<(), String> {
+        let digest = Sha256::digest(authorized_prompt.as_bytes())
+            .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let mut runs = self.runs.lock().await;
+        let binding = runs.get_mut(run_id).ok_or("coding-agent binding not found")?;
+        if binding.expected_prompt_sha256.as_ref().is_some_and(|old| old != &digest) {
+            return Err("coding-agent authorized prompt digest changed".into());
+        }
+        binding.expected_prompt_sha256 = Some(digest);
+        Ok(())
     }
 
     async fn mark_lost(
@@ -657,6 +686,19 @@ impl ToolRuntime {
                     run_id: prepared.run_id,
                 });
             }
+            if self.coding_agent_runs
+                .pin_authorized_prompt_hash(&prepared.run_id, &prepared.instruction)
+                .await
+                .is_err()
+            {
+                return CodingAgentTypedStartOutcome::Failure(CodingAgentStartFailure {
+                    kind: "coding_agent_prompt_origin_unverified".to_string(),
+                    message: "Authorized ACP prompt digest cannot be reconciled".to_string(),
+                    certainty: CodingAgentStartCertainty::OutcomeUnknown,
+                    recovery: RecoveryKind::Reconcile,
+                    run_id: prepared.run_id,
+                });
+            }
             self.coding_agent_runs
                 .attach_recorder(&prepared.run_id, recording_session_id)
                 .await;
@@ -750,6 +792,18 @@ impl ToolRuntime {
                         })
                     }
                 };
+                if let Err(message) = self.coding_agent_runs
+                    .pin_authorized_prompt_hash(&prepared.run_id, &prepared.instruction)
+                    .await
+                {
+                    return CodingAgentTypedStartOutcome::Failure(CodingAgentStartFailure {
+                        kind: "coding_agent_prompt_origin_unverified".to_string(),
+                        message,
+                        certainty: CodingAgentStartCertainty::OutcomeUnknown,
+                        recovery: RecoveryKind::Reconcile,
+                        run_id: prepared.run_id,
+                    });
+                }
                 self.record_coding_agent_lifecycle_if_needed(&prepared.run_id)
                     .await;
                 CodingAgentTypedStartOutcome::Run(binding.snapshot)
@@ -2415,6 +2469,7 @@ mod tests {
             provider_instance_id: "provider".to_string(),
             recording_session_id: None,
             recorded_lifecycle_mask: 0,
+            expected_prompt_sha256: None,
             snapshot: CodingAgentRunSnapshot {
                 run_id,
                 intent_fingerprint: "fingerprint".to_string(),
