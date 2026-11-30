@@ -596,6 +596,19 @@ mod tests {
         let receipt = ledger.issue_verified_acp_transport(&fact).unwrap();
         assert_eq!(ledger.issue_verified_acp_transport(&fact).unwrap(), receipt);
         let value = ledger.read(&receipt).unwrap().unwrap();
+        let derived = ledger.read_acp_by_run_and_prompt(
+            &fact.run_id, &fact.prompt_sha256
+        ).unwrap().unwrap();
+        assert_eq!(derived, value);
+        assert!(ledger.read_acp_by_run_and_prompt(
+            &fact.run_id, &"0".repeat(64)
+        ).unwrap().is_none());
+        assert!(ledger.read_acp_by_run_and_prompt(
+            "../other-identity", &fact.prompt_sha256
+        ).is_err());
+        assert!(ledger.read_acp_by_run_and_prompt(
+            &fact.run_id, "fake-hash"
+        ).is_err());
         assert_eq!(
             value["claim"]["event_kind"],
             "acp_model_transport_completed"
