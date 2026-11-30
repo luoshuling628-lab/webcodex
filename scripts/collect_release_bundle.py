@@ -789,8 +789,14 @@ def verify_bundle_directory(
         downloadable.add(runtime_manifest["filename"])
     if runtime_selected:
         downloadable.add("manifest-v2.json")
-        if build_kind != "release" or len(downloadable) != 32:
-            raise CollectionError("Runtime bundle must have exactly 32 primary checksummed release assets")
+        expected_runtime_downloadables = (2 * len(PLATFORMS) + len(INSTALLER_TARGETS)
+                                          + len(desktop_platforms) + 1
+                                          + len(runtime_contract.RUNTIME_TARGETS) + 2 + 1 + 1)
+        if build_kind != "release" or len(downloadable) != expected_runtime_downloadables:
+            raise CollectionError(
+                f"Runtime bundle must have exactly {expected_runtime_downloadables} "
+                "primary checksummed release assets"
+            )
     sums = _parse_sha256sums(sums_text, downloadable)
     if installer_files and build_kind == "release":
         if sums["manifest.json"] != sha256_file(root / "manifest.json"):
