@@ -31,9 +31,9 @@ use webcodex_core::coding_agent::CodingAgentCancelRequest;
 use webcodex_core::coding_agent::{
     validate_coding_agent_run_snapshot, validate_request, CodingAgentConfigValue,
     CodingAgentDispatchState, CodingAgentEvent, CodingAgentEventKind, CodingAgentExecutionState,
-    CodingAgentModelBoundary, CodingAgentObserveResult, CodingAgentProvider, CodingAgentRequest, CodingAgentResponse,
-    CodingAgentResponsePayload, CodingAgentRunInventory, CodingAgentRunSnapshot,
-    CodingAgentRunState, CodingAgentTerminal, CodingAgentUsage,
+    CodingAgentModelBoundary, CodingAgentObserveResult, CodingAgentProvider, CodingAgentRequest,
+    CodingAgentResponse, CodingAgentResponsePayload, CodingAgentRunInventory,
+    CodingAgentRunSnapshot, CodingAgentRunState, CodingAgentTerminal, CodingAgentUsage,
     CODING_AGENT_MAX_EVENTS_PER_RESPONSE, CODING_AGENT_MAX_INVENTORY_RUNS,
     CODING_AGENT_MAX_RETAINED_EVENTS, CODING_AGENT_STOP_REASON_CANCELLED,
     CODING_AGENT_STOP_REASON_END_TURN, CODING_AGENT_STOP_REASON_MAX_TOKENS,
@@ -160,8 +160,7 @@ impl RunEntry {
             return;
         }
         state.model_boundary = Some(boundary);
-        state.snapshot.observation_revision =
-            state.snapshot.observation_revision.saturating_add(1);
+        state.snapshot.observation_revision = state.snapshot.observation_revision.saturating_add(1);
         self.changed.notify_all();
     }
 
