@@ -656,13 +656,11 @@ impl CodingAgentManager {
                         };
                         match response.stop_reason {
                             StopReason::EndTurn => {
-                                self.finish_terminal(
-                                    &request.run_id,
-                                    &entry,
-                                    CodingAgentRunState::Completed,
-                                    CODING_AGENT_STOP_REASON_END_TURN,
-                                    None,
-                                );
+                                // Stage trusted raw wire bytes BEFORE the
+                                // committed terminal becomes visible. The
+                                // RunEntry only exposes this witness while
+                                // completed, so no early Observe can race
+                                // between completion and evidence publishing.
                                 if !model_boundary_invalid
                                     && model_text_chunks > 0
                                     && model_text_bytes > 0
@@ -680,6 +678,13 @@ impl CodingAgentManager {
                                         complete_model_text,
                                     });
                                 }
+                                self.finish_terminal(
+                                    &request.run_id,
+                                    &entry,
+                                    CodingAgentRunState::Completed,
+                                    CODING_AGENT_STOP_REASON_END_TURN,
+                                    None,
+                                );
                             }
                             StopReason::Cancelled => self.finish_terminal(
                                 &request.run_id,
