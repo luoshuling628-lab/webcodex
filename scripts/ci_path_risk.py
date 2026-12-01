@@ -374,7 +374,21 @@ def _classify_path(risk: Risk, path: str) -> None:
         )
         if any(token in lower for token in runner_native_tokens):
             _mark_windows_runner(risk, "runner-native")
-            _mark_macos(risk, "runner-native")
+            # ACP coding-agent wire/evidence owners are exercised by the
+            # Windows/Linux Host and Runner CI suites. Their generic source
+            # is not a macOS release artifact, so a macOS Hosted Runner must
+            # not gate the Windows/Linux-only Host lane. A platform-named
+            # file or a detected macOS/Windows cfg still requires the usual
+            # native counterpart validation; explicit macOS and release
+            # changes continue through their existing gates.
+            generic_acp_wire = (
+                ("/coding_agent/" in lower or lower.endswith("/coding_agent.rs"))
+                and not ({"windows", "macos", "darwin"} & tokens)
+            )
+            if generic_acp_wire:
+                risk.categories.add("acp-windows-linux-host")
+            else:
+                _mark_macos(risk, "runner-native")
             return
 
     # Platform-specific source outside the known ownership crates is still native
