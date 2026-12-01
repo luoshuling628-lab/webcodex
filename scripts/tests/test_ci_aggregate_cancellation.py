@@ -124,6 +124,29 @@ class AggregateCancellationTests(unittest.TestCase):
         self.assertIn("  windows-arm64:", extended)
 
 
+    def test_every_workflow_macos_runner_job_is_explicitly_disabled(self) -> None:
+        """Prevent new macOS lanes from bypassing the named retirement tests."""
+        workflow_dir = ROOT / ".github" / "workflows"
+        scanned = 0
+        for path in sorted((*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml"))):
+            document = path.read_text(encoding="utf-8")
+            if "\njobs:\n" not in document:
+                continue
+            jobs = document.split("\njobs:\n", 1)[1]
+            starts = list(re.finditer(r"(?m)^  ([A-Za-z0-9_-]+):\s*$", jobs))
+            for index, item in enumerate(starts):
+                body = jobs[item.end():starts[index + 1].start() if index + 1 < len(starts) else len(jobs)]
+                allocates_mac = re.search(
+                    r"(?im)^\s+(?:runs-on|runner|os):[^\n]*\bmacos(?:[-\w.]*)?", body
+                )
+                if allocates_mac is None:
+                    continue
+                scanned += 1
+                with self.subTest(workflow=path.name, job=item.group(1)):
+                    # It must be the job-level condition, not a skipped step.
+                    self.assertRegex(body, r"(?m)^    if: \$\{\{ false \}\}\s*$")
+        self.assertGreater(scanned, 0, "regression scan did not inspect a Mac runner job")
+
 
 if __name__ == "__main__":
     unittest.main()
