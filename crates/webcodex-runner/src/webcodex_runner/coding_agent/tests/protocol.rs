@@ -319,6 +319,74 @@ fn event_ring_capacity_and_continuation_are_bounded() {
     assert!(first.has_more);
     assert_eq!(first.events.len(), 32);
     assert!(first.first_retained_sequence > 1);
+    let initial_without_cursor = entry.observe(None, 32, 0).unwrap();
+    assert!(
+        initial_without_cursor.history_lost,
+        "a no-cursor first read must report already-evicted early model events"
+    );
+    assert_eq!(
+        initial_without_cursor.first_retained_sequence,
+        first.first_retained_sequence
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let raw_boundary = loop {
+        let current = entry.observe(None, 32, 1).unwrap();
+        if let Some(boundary) = current.model_boundary {
+            break boundary;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "exact ACP terminal text not published after ring eviction"
+        );
+    };
+    let raw_model_text = format!(
+        "hello{}",
+        (0..300)
+            .map(|index| format!("m{index}"))
+            .collect::<String>()
+    );
+    assert_eq!(
+        raw_boundary.complete_model_text.as_deref(),
+        Some(raw_model_text.as_str())
+    );
+    assert_eq!(raw_boundary.model_text_chunk_count, 301);
+    assert_eq!(raw_boundary.model_text_bytes, raw_model_text.len() as u64);
+    let digest = Sha256::digest(raw_model_text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(raw_boundary.model_text_sha256, digest);
+    let completed_snapshot = entry.snapshot();
+    let mut before_commit = completed_snapshot.clone();
+    before_commit.state = CodingAgentRunState::Running;
+    before_commit.execution_state = CodingAgentExecutionState::Started;
+    before_commit.terminal = None;
+    let staged = RunEntry::new(before_commit);
+    staged.publish_model_boundary(raw_boundary.clone());
+    assert!(
+        staged
+            .observe(None, 32, 0)
+            .unwrap()
+            .model_boundary
+            .is_none(),
+        "staged ACP text must remain hidden until completed terminal is published"
+    );
+    staged.publish_terminal(
+        completed_snapshot,
+        CodingAgentEvent {
+            sequence: 0,
+            kind: CodingAgentEventKind::Terminal,
+            text: None,
+            label: Some("end_turn".to_string()),
+            status: Some("completed".to_string()),
+            usage: None,
+        },
+    );
+    assert_eq!(
+        staged.observe(None, 32, 0).unwrap().model_boundary,
+        Some(raw_boundary),
+        "first completed Observe must include the already-staged model bytes"
+    );
     let second = entry.observe(Some(first.next_sequence), 32, 0).unwrap();
     assert!(second.run.state.terminal());
     assert!(!second.events.is_empty());

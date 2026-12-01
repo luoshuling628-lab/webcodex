@@ -169,6 +169,7 @@ pub(crate) enum RouteId {
     AuditStats,
     Healthz,
 
+    HostExecutionReceiptRead,
     RuntimeWebRoot,
     RuntimeWebAppJs,
     RuntimeWebStylesCss,

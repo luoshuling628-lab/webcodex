@@ -398,6 +398,23 @@ impl CodingAgentManager {
             }
         }
 
+        // Only the actual written ACP session/prompt frame and the actual
+        // child process's untruncated agent_message_chunk payloads contribute
+        // to this volatile transport witness. The original prompt bytes are
+        // Server-authorized via CodingAgentStartRequest, not model self-report.
+        let prompt_sha256 = Sha256::digest(request.instruction.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let mut model_text_hasher = Sha256::new();
+        // Keep an exact, bounded terminal answer independently of the
+        // presentation event ring, which may evict early text chunks.
+        // Overflow means NO complete text, not a truncated "full" answer.
+        let mut complete_model_text = Some(String::new());
+        let mut model_text_chunks = 0_u64;
+        let mut model_text_bytes = 0_u64;
+        let mut model_boundary_invalid = false;
+
         let mut cancel_sent = false;
         let mut cancel_deadline = None;
         loop {
@@ -435,6 +452,39 @@ impl CodingAgentManager {
             match rx.recv_timeout(ACP_POLL) {
                 Ok(ReaderEvent::Message(message)) => {
                     if message.get("method").and_then(Value::as_str) == Some("session/update") {
+                        if message
+                            .pointer("/params/update/sessionUpdate")
+                            .and_then(Value::as_str)
+                            == Some("agent_message_chunk")
+                        {
+                            // Explicitly bind each chunk to this exact ACP
+                            // Session. Hash raw text, NOT bounded UI previews.
+                            let same_session =
+                                message.pointer("/params/sessionId").and_then(Value::as_str)
+                                    == Some(session_id.as_str());
+                            if !same_session {
+                                model_boundary_invalid = true;
+                            } else if let Some(raw) = message
+                                .pointer("/params/update/content/text")
+                                .and_then(Value::as_str)
+                            {
+                                model_text_hasher.update(raw.as_bytes());
+                                if let Some(text) = complete_model_text.as_mut() {
+                                    if text.len().saturating_add(raw.len())
+                                        <= webcodex_core::coding_agent::CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES
+                                    {
+                                        text.push_str(raw);
+                                    } else {
+                                        complete_model_text = None;
+                                    }
+                                }
+                                model_text_chunks = model_text_chunks.saturating_add(1);
+                                model_text_bytes =
+                                    model_text_bytes.saturating_add(raw.len() as u64);
+                            } else {
+                                model_boundary_invalid = true;
+                            }
+                        }
                         if let Some(event) = normalize_update(&message) {
                             entry.push_event(event);
                         }
@@ -605,13 +655,37 @@ impl CodingAgentManager {
                             }
                         };
                         match response.stop_reason {
-                            StopReason::EndTurn => self.finish_terminal(
-                                &request.run_id,
-                                &entry,
-                                CodingAgentRunState::Completed,
-                                CODING_AGENT_STOP_REASON_END_TURN,
-                                None,
-                            ),
+                            StopReason::EndTurn => {
+                                // Stage trusted raw wire bytes BEFORE the
+                                // committed terminal becomes visible. The
+                                // RunEntry only exposes this witness while
+                                // completed, so no early Observe can race
+                                // between completion and evidence publishing.
+                                if !model_boundary_invalid
+                                    && model_text_chunks > 0
+                                    && model_text_bytes > 0
+                                {
+                                    let model_text_sha256 = model_text_hasher
+                                        .finalize()
+                                        .iter()
+                                        .map(|byte| format!("{byte:02x}"))
+                                        .collect();
+                                    entry.publish_model_boundary(CodingAgentModelBoundary {
+                                        prompt_sha256,
+                                        model_text_sha256,
+                                        model_text_chunk_count: model_text_chunks,
+                                        model_text_bytes,
+                                        complete_model_text,
+                                    });
+                                }
+                                self.finish_terminal(
+                                    &request.run_id,
+                                    &entry,
+                                    CodingAgentRunState::Completed,
+                                    CODING_AGENT_STOP_REASON_END_TURN,
+                                    None,
+                                );
+                            }
                             StopReason::Cancelled => self.finish_terminal(
                                 &request.run_id,
                                 &entry,

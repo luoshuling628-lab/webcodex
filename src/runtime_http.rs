@@ -602,6 +602,76 @@ pub async fn runtime_status(req: &mut Request, depot: &mut Depot, res: &mut Resp
     render_result(res, &audit, "get_runtime_status", None, result);
 }
 
+/// Administrative, read-only lookup of an immutable Host-owned receipt.
+/// It cannot accept a claim or sign a model/Runner-supplied payload. Missing
+/// signer configuration or missing Host evidence fails closed.
+#[handler]
+pub async fn host_execution_receipt_read(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let authorized = depot
+        .obtain::<crate::auth::AuthContext>()
+        .ok()
+        .is_some_and(|auth| auth.is_admin_caller());
+    if !authorized {
+        res.status_code(StatusCode::FORBIDDEN);
+        res.render(json_error(
+            StatusCode::FORBIDDEN,
+            "Host proof readback requires administrator authority",
+        ));
+        return;
+    }
+    let reference = req.query::<String>("ref");
+    let run_id = req.query::<String>("run_id");
+    let prompt_sha256 = req.query::<String>("prompt_sha256");
+    // Exactly one read selector; never permit ambiguous or partial queries.
+    if (reference.is_some() && (run_id.is_some() || prompt_sha256.is_some()))
+        || (reference.is_none() && (run_id.is_none() || prompt_sha256.is_none()))
+    {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(json_error(
+            StatusCode::BAD_REQUEST,
+            "Provide either ref or both run_id and prompt_sha256",
+        ));
+        return;
+    }
+    // Same locked Server Owner for issuance and independent lookup.
+    // No client claim body or key path can be provided to this route.
+    let store = match crate::tool_runtime::host_proof::HostProofLedger::from_server_environment() {
+        Ok(store) => store,
+        Err(_) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Trusted Host proof signer is not configured",
+            ));
+            return;
+        }
+    };
+    let verified = match reference {
+        Some(reference) => store.read(&reference),
+        None => store.read_acp_by_run_and_prompt(
+            run_id.as_deref().unwrap_or_default(),
+            prompt_sha256.as_deref().unwrap_or_default(),
+        ),
+    };
+    match verified {
+        Ok(Some(receipt)) => {
+            res.status_code(StatusCode::OK);
+            res.render(Json(receipt));
+        }
+        Ok(None) => {
+            res.status_code(StatusCode::NOT_FOUND);
+            res.render(json_error(StatusCode::NOT_FOUND, "Host receipt not found"));
+        }
+        Err(_) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(json_error(
+                StatusCode::BAD_REQUEST,
+                "Invalid or unauthenticated Host receipt",
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "runtime_http_tests.rs"]
 mod tests;

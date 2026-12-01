@@ -7,6 +7,9 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
+#[cfg(test)]
+use sha2::Sha256;
 use std::collections::BTreeMap;
 
 pub const CODING_AGENT_MAX_PROVIDERS: usize = 8;
@@ -19,6 +22,9 @@ pub const CODING_AGENT_MAX_ENV_MAPPINGS: usize = 64;
 /// Maximum byte length of a declared ACP environment variable name.
 pub const CODING_AGENT_MAX_ENV_NAME_BYTES: usize = 256;
 pub const CODING_AGENT_MAX_RUN_ID_BYTES: usize = 96;
+/// Max exact model text carried over the authenticated ACP Observe path.
+/// Larger outputs retain only their complete SHA-256, never a truncated text claim.
+pub const CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES: usize = 16 * 1024;
 pub const CODING_AGENT_MAX_INTENT_FINGERPRINT_BYTES: usize = 96;
 pub const CODING_AGENT_MAX_PROJECT_ID_BYTES: usize = 512;
 pub const CODING_AGENT_MAX_PROJECT_ROOT_BYTES: usize = 4096;
@@ -432,6 +438,24 @@ impl CodingAgentRequest {
     }
 }
 
+/// Runner-observed ACP transport facts. These digests cover the exact text
+/// handed to session/prompt and the concatenation of untruncated
+/// agent_message_chunk text received from the child process. They prove
+/// observed transport only, NOT semantic model/Skill consumption or new-chat
+/// routing; that requires independent Host-side context binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodingAgentModelBoundary {
+    pub prompt_sha256: String,
+    pub model_text_sha256: String,
+    pub model_text_chunk_count: u64,
+    pub model_text_bytes: u64,
+    /// Entire raw model answer, only when it fits the bounded trusted wire.
+    /// None means no complete text proof; never substitute event-ring excerpts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete_model_text: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodingAgentObserveResult {
@@ -441,6 +465,9 @@ pub struct CodingAgentObserveResult {
     pub next_sequence: u64,
     pub has_more: bool,
     pub history_lost: bool,
+    /// Volatile until a separate authoritative receipt is durably committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_boundary: Option<CodingAgentModelBoundary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -685,6 +712,39 @@ pub fn validate_response_for_request(
     let run = match (request, payload) {
         (CodingAgentRequest::Start(_), CodingAgentResponsePayload::Start { run }) => run,
         (CodingAgentRequest::Observe(_), CodingAgentResponsePayload::Observe { observation }) => {
+            if let Some(boundary) = &observation.model_boundary {
+                let digest_valid = |digest: &str| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                };
+                if observation.run.state != CodingAgentRunState::Completed
+                    || observation.run.execution_state != CodingAgentExecutionState::Completed
+                    || !digest_valid(&boundary.prompt_sha256)
+                    || !digest_valid(&boundary.model_text_sha256)
+                    || boundary.model_text_chunk_count == 0
+                    || boundary.model_text_bytes == 0
+                {
+                    return Err("CodingAgentRun ACP model boundary evidence is invalid".into());
+                }
+                if let Some(full_text) = boundary.complete_model_text.as_ref() {
+                    let digest = sha2::Sha256::digest(full_text.as_bytes());
+                    let actual = digest
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    if full_text.is_empty()
+                        || full_text.len() > CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES
+                        || full_text.len() as u64 != boundary.model_text_bytes
+                        || actual != boundary.model_text_sha256
+                    {
+                        return Err(
+                            "CodingAgentRun model text complete SHA or length mismatch".into()
+                        );
+                    }
+                }
+            }
             if observation.events.len() > CODING_AGENT_MAX_EVENTS_PER_RESPONSE {
                 return Err("CodingAgentRun response contains too many events".to_string());
             }
@@ -1345,6 +1405,7 @@ mod tests {
                 next_sequence: 1,
                 has_more: false,
                 history_lost: false,
+                model_boundary: None,
             },
         });
         let observe_request = CodingAgentRequest::Observe(CodingAgentObserveRequest {
@@ -1354,6 +1415,64 @@ mod tests {
             wait_secs: 0,
         });
         assert!(validate_response_for_request(&observe_request, &response).is_err());
+    }
+
+    #[test]
+    fn complete_acp_model_text_must_match_untruncated_sha256_and_exact_bytes() {
+        let original = r#"{"s04":"HUMAN_SELECTION_PENDING","saved":false}"#;
+        let sha256 = Sha256::digest(original.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let request = CodingAgentRequest::Observe(CodingAgentObserveRequest {
+            run_id: "wc_agent_run_semantic_matrix".to_string(),
+            after_sequence: None,
+            limit: 32,
+            wait_secs: 0,
+        });
+        let good = CodingAgentResponse::success(CodingAgentResponsePayload::Observe {
+            observation: CodingAgentObserveResult {
+                run: snapshot(
+                    CodingAgentRunState::Completed,
+                    CodingAgentExecutionState::Completed,
+                    Some("end_turn"),
+                    None,
+                ),
+                events: Vec::new(),
+                first_retained_sequence: 138,
+                next_sequence: 270,
+                has_more: false,
+                history_lost: true,
+                model_boundary: Some(CodingAgentModelBoundary {
+                    prompt_sha256: "a".repeat(64),
+                    model_text_sha256: sha256,
+                    model_text_chunk_count: 269,
+                    model_text_bytes: original.len() as u64,
+                    complete_model_text: Some(original.to_string()),
+                }),
+            },
+        });
+        assert!(validate_response_for_request(&request, &good).is_ok());
+        let mut bad = good.clone();
+        if let Some(CodingAgentResponsePayload::Observe { observation }) = bad.payload.as_mut() {
+            observation
+                .model_boundary
+                .as_mut()
+                .unwrap()
+                .complete_model_text = Some("tampered response".to_string());
+        }
+        assert!(validate_response_for_request(&request, &bad).is_err());
+        let mut too_long = good;
+        if let Some(CodingAgentResponsePayload::Observe { observation }) = too_long.payload.as_mut()
+        {
+            observation
+                .model_boundary
+                .as_mut()
+                .unwrap()
+                .complete_model_text =
+                Some("x".repeat(CODING_AGENT_MAX_COMPLETE_MODEL_TEXT_BYTES + 1));
+        }
+        assert!(validate_response_for_request(&request, &too_long).is_err());
     }
 
     fn snapshot(

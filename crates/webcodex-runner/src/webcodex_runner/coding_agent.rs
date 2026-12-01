@@ -31,9 +31,9 @@ use webcodex_core::coding_agent::CodingAgentCancelRequest;
 use webcodex_core::coding_agent::{
     validate_coding_agent_run_snapshot, validate_request, CodingAgentConfigValue,
     CodingAgentDispatchState, CodingAgentEvent, CodingAgentEventKind, CodingAgentExecutionState,
-    CodingAgentObserveResult, CodingAgentProvider, CodingAgentRequest, CodingAgentResponse,
-    CodingAgentResponsePayload, CodingAgentRunInventory, CodingAgentRunSnapshot,
-    CodingAgentRunState, CodingAgentTerminal, CodingAgentUsage,
+    CodingAgentModelBoundary, CodingAgentObserveResult, CodingAgentProvider, CodingAgentRequest,
+    CodingAgentResponse, CodingAgentResponsePayload, CodingAgentRunInventory,
+    CodingAgentRunSnapshot, CodingAgentRunState, CodingAgentTerminal, CodingAgentUsage,
     CODING_AGENT_MAX_EVENTS_PER_RESPONSE, CODING_AGENT_MAX_INVENTORY_RUNS,
     CODING_AGENT_MAX_RETAINED_EVENTS, CODING_AGENT_STOP_REASON_CANCELLED,
     CODING_AGENT_STOP_REASON_END_TURN, CODING_AGENT_STOP_REASON_MAX_TOKENS,
@@ -66,6 +66,8 @@ struct LiveRunState {
     events: VecDeque<CodingAgentEvent>,
     first_retained_sequence: u64,
     next_sequence: u64,
+    /// Volatile ACP text-wire observation; never inferred from durable terminal.
+    model_boundary: Option<CodingAgentModelBoundary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +93,7 @@ impl RunEntry {
                 events: VecDeque::new(),
                 first_retained_sequence: 1,
                 next_sequence: 1,
+                model_boundary: None,
             }),
             changed: Condvar::new(),
             cancel_requested: AtomicBool::new(false),
@@ -148,6 +151,20 @@ impl RunEntry {
         self.changed.notify_all();
     }
 
+    fn publish_model_boundary(&self, boundary: CodingAgentModelBoundary) {
+        let mut state = self.state.lock().unwrap();
+        // Pre-stage exact wire bytes only for an active ACP Run. They
+        // are NOT visible to observers until the same Run's completed
+        // terminal is durably committed. A failed commit/lost Run never
+        // exposes model output as verified, even after a Runner restart.
+        if state.snapshot.state != CodingAgentRunState::Running {
+            return;
+        }
+        state.model_boundary = Some(boundary);
+        // No separate notification: the atomic completed-terminal state
+        // publication will wake observers with both terminal and bytes.
+    }
+
     fn observe(
         &self,
         after: Option<u64>,
@@ -178,8 +195,13 @@ impl RunEntry {
             state = next;
         }
         let requested = after.unwrap_or_else(|| state.first_retained_sequence.saturating_sub(1));
-        let history_lost =
-            after.is_some_and(|value| value.saturating_add(1) < state.first_retained_sequence);
+        // A caller without a cursor asks for the beginning of the Run.
+        // If the ring already evicted early chunks, that is still history
+        // loss. Previously this branch falsely returned false and downstream
+        // S03 incorrectly treated a JSON suffix as a complete model answer.
+        let history_lost = after.map_or(state.first_retained_sequence > 1, |value| {
+            value.saturating_add(1) < state.first_retained_sequence
+        });
         let effective = requested.max(state.first_retained_sequence.saturating_sub(1));
         let mut events = state
             .events
@@ -203,6 +225,11 @@ impl RunEntry {
             next_sequence: last,
             has_more,
             history_lost,
+            model_boundary: if state.snapshot.state == CodingAgentRunState::Completed {
+                state.model_boundary.clone()
+            } else {
+                None
+            },
         })
     }
 }

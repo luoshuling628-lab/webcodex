@@ -1,8 +1,8 @@
 use super::RouteAuth::AuthMiddleware;
 use super::{route, AuditClass::*, RouteId::*, RouteMethod::*, RouteSpec, RouteSurface::*};
 use webcodex_core::authority::{
-    OAuthBodyAwarePolicy, OAuthRouteScopePolicy::*, SCOPE_PROJECT_WRITE, SCOPE_RUNNER_MANAGE,
-    SCOPE_RUNTIME_READ,
+    OAuthBodyAwarePolicy, OAuthRouteScopePolicy::*, SCOPE_ADMIN, SCOPE_PROJECT_WRITE,
+    SCOPE_RUNNER_MANAGE, SCOPE_RUNTIME_READ,
 };
 
 pub(super) const ROUTES: &[RouteSpec] = &[
@@ -49,6 +49,15 @@ pub(super) const ROUTES: &[RouteSpec] = &[
         Require(SCOPE_RUNNER_MANAGE),
         RuntimeApi,
         Other,
+        AuthMiddleware,
+    ),
+    route(
+        HostExecutionReceiptRead,
+        Get,
+        "/api/runtime/immutable-execution-receipts",
+        Require(SCOPE_ADMIN),
+        RuntimeApi,
+        Report,
         AuthMiddleware,
     ),
 ];

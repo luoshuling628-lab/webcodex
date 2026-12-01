@@ -59,6 +59,9 @@ pub(crate) struct ServerRunBinding {
     provider_instance_id: String,
     recording_session_id: Option<String>,
     recorded_lifecycle_mask: u8,
+    /// Server-computed digest of the exact authorized ACP prompt. A Runner
+    /// observation without this Server-side binding has NO proof authority.
+    expected_prompt_sha256: Option<String>,
     snapshot: CodingAgentRunSnapshot,
 }
 
@@ -159,6 +162,15 @@ fn merge_server_run_binding_locked(
         return Ok(incoming);
     };
 
+    if existing.expected_prompt_sha256.is_some()
+        && incoming.expected_prompt_sha256.is_some()
+        && existing.expected_prompt_sha256 != incoming.expected_prompt_sha256
+    {
+        return Err("coding-agent ACP prompt origin digest conflict".into());
+    }
+    incoming.expected_prompt_sha256 = incoming
+        .expected_prompt_sha256
+        .or_else(|| existing.expected_prompt_sha256.clone());
     let disposition = merge_coding_agent_run_snapshot(&existing.snapshot, &incoming.snapshot)?;
     match disposition {
         CodingAgentObservationMerge::Stale | CodingAgentObservationMerge::ExactReplay => {
@@ -233,11 +245,36 @@ impl CodingAgentServerState {
             provider_instance_id: run.provider_instance_id.clone(),
             recording_session_id,
             recorded_lifecycle_mask: 0,
+            expected_prompt_sha256: None,
             snapshot: run,
         };
         let mut runs = self.runs.lock().await;
         prune_server_runs_locked(&mut runs, Utc::now().timestamp());
         merge_server_run_binding_locked(&mut runs, incoming)
+    }
+
+    async fn pin_authorized_prompt_hash(
+        &self,
+        run_id: &str,
+        authorized_prompt: &str,
+    ) -> Result<(), String> {
+        let digest = Sha256::digest(authorized_prompt.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let mut runs = self.runs.lock().await;
+        let binding = runs
+            .get_mut(run_id)
+            .ok_or("coding-agent binding not found")?;
+        if binding
+            .expected_prompt_sha256
+            .as_ref()
+            .is_some_and(|old| old != &digest)
+        {
+            return Err("coding-agent authorized prompt digest changed".into());
+        }
+        binding.expected_prompt_sha256 = Some(digest);
+        Ok(())
     }
 
     async fn mark_lost(
@@ -657,6 +694,20 @@ impl ToolRuntime {
                     run_id: prepared.run_id,
                 });
             }
+            if self
+                .coding_agent_runs
+                .pin_authorized_prompt_hash(&prepared.run_id, &prepared.instruction)
+                .await
+                .is_err()
+            {
+                return CodingAgentTypedStartOutcome::Failure(CodingAgentStartFailure {
+                    kind: "coding_agent_prompt_origin_unverified".to_string(),
+                    message: "Authorized ACP prompt digest cannot be reconciled".to_string(),
+                    certainty: CodingAgentStartCertainty::OutcomeUnknown,
+                    recovery: RecoveryKind::Reconcile,
+                    run_id: prepared.run_id,
+                });
+            }
             self.coding_agent_runs
                 .attach_recorder(&prepared.run_id, recording_session_id)
                 .await;
@@ -712,6 +763,7 @@ impl ToolRuntime {
                             &request_id,
                             &prepared.run_id,
                             &prepared.authority_fingerprint,
+                            &prepared.instruction,
                             recording_session_id,
                             auth,
                         )
@@ -750,6 +802,19 @@ impl ToolRuntime {
                         })
                     }
                 };
+                if let Err(message) = self
+                    .coding_agent_runs
+                    .pin_authorized_prompt_hash(&prepared.run_id, &prepared.instruction)
+                    .await
+                {
+                    return CodingAgentTypedStartOutcome::Failure(CodingAgentStartFailure {
+                        kind: "coding_agent_prompt_origin_unverified".to_string(),
+                        message,
+                        certainty: CodingAgentStartCertainty::OutcomeUnknown,
+                        recovery: RecoveryKind::Reconcile,
+                        run_id: prepared.run_id,
+                    });
+                }
                 self.record_coding_agent_lifecycle_if_needed(&prepared.run_id)
                     .await;
                 CodingAgentTypedStartOutcome::Run(binding.snapshot)
@@ -884,6 +949,7 @@ impl ToolRuntime {
                     next_sequence: after_sequence.unwrap_or(0),
                     has_more: false,
                     history_lost: true,
+                    model_boundary: None,
                 },
                 self.coding_agent_runs.as_ref(),
                 token_reset,
@@ -919,6 +985,7 @@ impl ToolRuntime {
                             next_sequence: after_sequence.unwrap_or(0),
                             has_more: false,
                             history_lost: true,
+                            model_boundary: None,
                         },
                         self.coding_agent_runs.as_ref(),
                         true,
@@ -1013,6 +1080,58 @@ impl ToolRuntime {
                     }
                 };
                 observation.run = merged.snapshot;
+                // Actual ACP stdin/stdout boundary, not a model self-report:
+                // the Server independently checks the digest of the exact
+                // prompt it authorized before asking the existing private
+                // signer to mint a TRANSPORT-ONLY (non-admission) receipt.
+                if let Some(wire) = observation.model_boundary.as_ref() {
+                    let server_bound = self.coding_agent_runs.get(&run_id).await;
+                    let origin_matches = server_bound.as_ref().is_some_and(|bound| {
+                        bound.expected_prompt_sha256.as_deref() == Some(wire.prompt_sha256.as_str())
+                            && bound.runner_instance_id == client.runner_instance_id
+                            && bound.snapshot.state == CodingAgentRunState::Completed
+                            && bound.snapshot.execution_state
+                                == CodingAgentExecutionState::Completed
+                    });
+                    if !origin_matches {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            "ACP model wire observation unbound to Server-authorized prompt; do not sign"
+                        );
+                        // A successful Runner-supplied digest without exact
+                        // Server prompt provenance is not safe to expose as
+                        // complete authenticated model output.
+                        observation.model_boundary = None;
+                    } else {
+                        let verified = super::host_proof::VerifiedAcpTransport {
+                            run_id: run_id.clone(),
+                            project: observation.run.runtime_project_id.clone(),
+                            provider_id: observation.run.provider_id.clone(),
+                            runner_instance_id: client.runner_instance_id.clone(),
+                            prompt_sha256: wire.prompt_sha256.clone(),
+                            model_text_sha256: wire.model_text_sha256.clone(),
+                            chunk_count: wire.model_text_chunk_count,
+                            text_bytes: wire.model_text_bytes,
+                            complete_model_text: wire.complete_model_text.clone(),
+                        };
+                        match super::host_proof::HostProofLedger::from_server_environment() {
+                            Ok(ledger) => match ledger.issue_verified_acp_transport(&verified) {
+                                Ok(reference) => tracing::info!(
+                                    run_id = %run_id, receipt_ref = %reference,
+                                    "Host ACP transport-only receipt durably signed (not Skill proof)"
+                                ),
+                                Err(error) => tracing::warn!(
+                                    run_id = %run_id, error = %error,
+                                    "Host ACP transport receipt not committed"
+                                ),
+                            },
+                            Err(error) => tracing::debug!(
+                                run_id = %run_id, error = %error,
+                                "Host ACP transport signer unconfigured; evidence not issued"
+                            ),
+                        }
+                    }
+                }
                 self.record_coding_agent_lifecycle_if_needed(&run_id).await;
                 ToolResult::ok(observe_projection(
                     observation,
@@ -1031,6 +1150,7 @@ impl ToolRuntime {
                             next_sequence: after_sequence.unwrap_or(0),
                             has_more: false,
                             history_lost: true,
+                            model_boundary: None,
                         },
                         self.coding_agent_runs.as_ref(),
                         token_reset,
@@ -1417,6 +1537,7 @@ impl ToolRuntime {
         request_id: &str,
         run_id: &str,
         authority: &str,
+        authorized_prompt: &str,
         recording_session_id: Option<String>,
         auth: Option<&AuthContext>,
     ) -> CodingAgentTypedStartOutcome {
@@ -1426,6 +1547,19 @@ impl ToolRuntime {
             .await;
         match self.reconcile_run(run_id, authority, auth).await {
             Ok(Some(binding)) => {
+                if let Err(message) = self
+                    .coding_agent_runs
+                    .pin_authorized_prompt_hash(run_id, authorized_prompt)
+                    .await
+                {
+                    return CodingAgentTypedStartOutcome::Failure(CodingAgentStartFailure {
+                        kind: "coding_agent_prompt_origin_unverified".to_string(),
+                        message,
+                        certainty: CodingAgentStartCertainty::OutcomeUnknown,
+                        recovery: RecoveryKind::Reconcile,
+                        run_id: run_id.to_string(),
+                    });
+                }
                 self.coding_agent_runs
                     .attach_recorder(run_id, recording_session_id)
                     .await;
@@ -2249,7 +2383,7 @@ fn observe_projection(
         .iter()
         .map(event_projection)
         .collect::<Vec<_>>();
-    json!({
+    let mut result = json!({
         "run_id": run.run_id,
         "project": run.runtime_project_id,
         "provider_id": run.provider_id,
@@ -2261,7 +2395,20 @@ fn observe_projection(
         "history_lost": observation.history_lost || reset,
         "first_retained_sequence": observation.first_retained_sequence,
         "terminal": terminal_projection(run),
-    })
+    });
+    // The event ring may evict the earliest model tokens even if the final
+    // state is Completed. Deliver the independently validated *entire*
+    // terminal text from the same ACP stream. Never synthesize it from
+    // bounded display events or return a truncated body as complete.
+    if let Some(boundary) = observation.model_boundary.as_ref() {
+        if let Some(full_text) = boundary.complete_model_text.as_deref() {
+            result["complete_model_text"] = json!(full_text);
+            result["complete_model_text_sha256"] = json!(boundary.model_text_sha256);
+            result["complete_model_text_bytes"] = json!(boundary.model_text_bytes);
+            result["complete_model_text_source"] = json!("ACP_RAW_WIRE_VERIFIED_BY_HOST");
+        }
+    }
+    result
 }
 
 fn event_projection(event: &CodingAgentEvent) -> Value {
@@ -2412,6 +2559,7 @@ mod tests {
             provider_instance_id: "provider".to_string(),
             recording_session_id: None,
             recorded_lifecycle_mask: 0,
+            expected_prompt_sha256: None,
             snapshot: CodingAgentRunSnapshot {
                 run_id,
                 intent_fingerprint: "fingerprint".to_string(),
@@ -2460,6 +2608,43 @@ mod tests {
             build: None,
             job_concurrency_limit: None,
         }
+    }
+
+    #[tokio::test]
+    async fn host_prompt_digest_is_independent_of_runner_and_cannot_be_overridden() {
+        let state = CodingAgentServerState::default();
+        let client = test_shell_client();
+        let run_id = "wc_agent_run_authorized_prompt_sha";
+        let now = chrono::Utc::now().timestamp();
+        let run =
+            test_server_binding(run_id.to_string(), CodingAgentRunState::Running, now).snapshot;
+        state.bind(&client, run, None).await.unwrap();
+        state
+            .pin_authorized_prompt_hash(run_id, "exact prompt provided by Server")
+            .await
+            .unwrap();
+        let expected = Sha256::digest(b"exact prompt provided by Server")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            state.get(run_id).await.unwrap().expected_prompt_sha256,
+            Some(expected)
+        );
+        assert!(state
+            .pin_authorized_prompt_hash(run_id, "malicious changed prompt")
+            .await
+            .is_err());
+        // A later Runner binding must not delete Server-owned provenance.
+        let later =
+            test_server_binding(run_id.to_string(), CodingAgentRunState::Running, now).snapshot;
+        state.bind(&client, later, None).await.unwrap();
+        assert!(state
+            .get(run_id)
+            .await
+            .unwrap()
+            .expected_prompt_sha256
+            .is_some());
     }
 
     #[tokio::test]
@@ -2609,6 +2794,48 @@ mod tests {
     }
 
     #[test]
+    fn completed_exact_model_text_survives_older_event_ring_eviction() {
+        let tokens = CodingAgentServerState::default();
+        let binding = test_server_binding(
+            "wc_agent_run_model_full_terminal_123".to_string(),
+            CodingAgentRunState::Completed,
+            1,
+        );
+        let complete_text = r#"{"s04":"HUMAN_SELECTION_PENDING","saved":false}"#;
+        let sha256 = Sha256::digest(complete_text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let observation = CodingAgentObserveResult {
+            run: binding.snapshot,
+            events: Vec::new(),
+            first_retained_sequence: 138,
+            next_sequence: 270,
+            has_more: false,
+            history_lost: false,
+            model_boundary: Some(webcodex_core::coding_agent::CodingAgentModelBoundary {
+                prompt_sha256: "a".repeat(64),
+                model_text_sha256: sha256.clone(),
+                model_text_chunk_count: 269,
+                model_text_bytes: complete_text.len() as u64,
+                complete_model_text: Some(complete_text.to_string()),
+            }),
+        };
+        let out = observe_projection(observation, &tokens, false);
+        assert_eq!(out["first_retained_sequence"], 138);
+        assert_eq!(out["complete_model_text"], complete_text);
+        assert_eq!(out["complete_model_text_sha256"], sha256);
+        assert_eq!(
+            out["complete_model_text_source"],
+            "ACP_RAW_WIRE_VERIFIED_BY_HOST"
+        );
+        let schema = webcodex_tool_contracts::output_schema_for_tool("observe_coding_agent");
+        let envelope = serde_json::json!({"success": true, "output": out});
+        webcodex_tool_contracts::test_support::validate_schema_instance(&envelope, &schema)
+            .expect("complete ACP terminal text must match the public observe schema");
+    }
+
+    #[test]
     fn successful_observe_projection_satisfies_schema_without_recovery_kind() {
         let schema = webcodex_tool_contracts::output_schema_for_tool("observe_coding_agent");
         let failure = serde_json::json!({
@@ -2648,6 +2875,7 @@ mod tests {
                     next_sequence: 0,
                     has_more: false,
                     history_lost: state.terminal(),
+                    model_boundary: None,
                 },
                 &tokens,
                 false,
