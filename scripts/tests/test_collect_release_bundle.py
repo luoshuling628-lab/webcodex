@@ -15,7 +15,7 @@ from scripts import collect_release_bundle as collector
 
 SOURCE_SHA = "a" * 40
 RUN_ID = 123456
-VERSION = "0.4.3"
+VERSION = "0.5.0"
 SOURCE_REF = f"release/v{VERSION}"
 
 
@@ -75,7 +75,7 @@ def _write_bundle(root: Path, tag: str, build_kind: str, *, unified: bool = Fals
                 "version": VERSION,
                 "source_sha": SOURCE_SHA,
                 "source_workflow_run_id": RUN_ID,
-                "source_workflow_ref": f"{collector.DEFAULT_REPO}/.github/workflows/release-build.yml@refs/tags/v{VERSION}" if guarded else "test/.github/workflows/release-build.yml@refs/tags/v0.4.3",
+                "source_workflow_ref": f"{collector.DEFAULT_REPO}/.github/workflows/release-build.yml@refs/tags/v{VERSION}" if guarded else f"test/.github/workflows/release-build.yml@refs/tags/v{VERSION}",
                 **({"artifacts": {"webcodex": {"build_info": guarded_cli_info, "build_info_sha256": hashlib.sha256(json.dumps(guarded_cli_info, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}}} if guarded and platform.startswith("win32-") else {}),
                 "platform": platform,
             }).encode()
