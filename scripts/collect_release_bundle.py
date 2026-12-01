@@ -21,14 +21,12 @@ from pathlib import Path
 from typing import BinaryIO
 
 DEFAULT_REPO = "yyjeqhc/webcodex"
-PLATFORMS = ("linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "win32-x64", "win32-arm64")
+PLATFORMS = ("linux-x64", "linux-arm64", "win32-x64", "win32-arm64")
 INSTALLER_TARGETS = {
     "linux-x64-deb": ("linux-x64", "deb"),
     "linux-x64-rpm": ("linux-x64", "rpm"),
     "linux-arm64-deb": ("linux-arm64", "deb"),
     "linux-arm64-rpm": ("linux-arm64", "rpm"),
-    "darwin-x64-pkg": ("darwin-x64", "pkg"),
-    "darwin-arm64-pkg": ("darwin-arm64", "pkg"),
     "win32-x64-exe": ("win32-x64", "exe"),
     "win32-arm64-exe": ("win32-arm64", "exe"),
 }
@@ -40,9 +38,9 @@ except ImportError:
     import prepare_release_metadata as release_metadata
 
 BINARIES = ("webcodex", "webcodex-server", "webcodex-runner")
-DESKTOP_PLATFORMS = ("darwin-arm64", "win32-x64", "win32-arm64")
-SUPPLEMENTAL_DESKTOP_PLATFORMS = ("darwin-x64",)
-ALL_DESKTOP_PLATFORMS = ("darwin-x64", *DESKTOP_PLATFORMS)
+DESKTOP_PLATFORMS = ("win32-x64", "win32-arm64")
+SUPPLEMENTAL_DESKTOP_PLATFORMS = ()
+ALL_DESKTOP_PLATFORMS = DESKTOP_PLATFORMS
 SUPPLEMENTAL_DESKTOP_FIRST_VERSION = (0, 4, 3)
 
 
@@ -791,8 +789,14 @@ def verify_bundle_directory(
         downloadable.add(runtime_manifest["filename"])
     if runtime_selected:
         downloadable.add("manifest-v2.json")
-        if build_kind != "release" or len(downloadable) != 32:
-            raise CollectionError("Runtime bundle must have exactly 32 primary checksummed release assets")
+        expected_runtime_downloadables = (2 * len(PLATFORMS) + len(INSTALLER_TARGETS)
+                                          + len(desktop_platforms) + 1
+                                          + len(runtime_contract.RUNTIME_TARGETS) + 2 + 1 + 1)
+        if build_kind != "release" or len(downloadable) != expected_runtime_downloadables:
+            raise CollectionError(
+                f"Runtime bundle must have exactly {expected_runtime_downloadables} "
+                "primary checksummed release assets"
+            )
     sums = _parse_sha256sums(sums_text, downloadable)
     if installer_files and build_kind == "release":
         if sums["manifest.json"] != sha256_file(root / "manifest.json"):

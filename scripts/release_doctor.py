@@ -25,13 +25,11 @@ else:
 EXPECTED_PLATFORMS = (
     "linux-x64",
     "linux-arm64",
-    "darwin-x64",
-    "darwin-arm64",
     "win32-x64",
     "win32-arm64",
 )
-EXPECTED_DESKTOP_PLATFORMS = ("darwin-arm64", "win32-x64", "win32-arm64")
-EXPECTED_SUPPLEMENTAL_DESKTOP_PLATFORMS = ("darwin-x64",)
+EXPECTED_DESKTOP_PLATFORMS = ("win32-x64", "win32-arm64")
+EXPECTED_SUPPLEMENTAL_DESKTOP_PLATFORMS = ()
 REQUIRED_TOOLS = ("git", "gh", "npm", "node", "python3", "bash")
 
 
@@ -80,9 +78,8 @@ def _platform_contract(root: Path) -> str:
             f"npm manifest platform contract drift: expected={EXPECTED_PLATFORMS} actual={tuple(artifacts) if isinstance(artifacts, dict) else None}"
         )
     return (
-        "six-platform npm runtime contract plus primary Desktop "
-        f"{', '.join(EXPECTED_DESKTOP_PLATFORMS)} and supplemental Desktop "
-        f"{', '.join(EXPECTED_SUPPLEMENTAL_DESKTOP_PLATFORMS)}: {', '.join(EXPECTED_PLATFORMS)}"
+        "four-platform Linux/Windows npm runtime contract plus primary Desktop "
+        f"{', '.join(EXPECTED_DESKTOP_PLATFORMS)}: {', '.join(EXPECTED_PLATFORMS)}"
     )
 
 
@@ -110,9 +107,6 @@ def _workflow_contract(root: Path) -> str:
             ("DESKTOP_RESULT", ci),
             ("prepare_desktop_bundle.ps1", ci),
             ("desktop_install_windows_smoke.ps1", ci),
-            ("prepare_desktop_bundle_macos.py", ci),
-            ("desktop_install_macos_smoke.sh", ci),
-            ("darwin-arm64", ci),
             ("test-docker-server:", ci),
             ("needs_docker", ci),
             ("linux/amd64", ci),
@@ -122,14 +116,10 @@ def _workflow_contract(root: Path) -> str:
             ("workflow_call:", extended),
             ("workflow_dispatch:", extended),
             ("ubuntu-24.04-arm", extended),
-            ("macos-15-intel", extended),
             ("windows-11-arm", extended),
-            ("darwin-x64", extended),
             ("win32-arm64", extended),
             ("prepare_desktop_bundle.ps1", extended),
             ("desktop_install_windows_smoke.ps1", extended),
-            ("prepare_desktop_bundle_macos.py", extended),
-            ("desktop_install_macos_smoke.sh", extended),
         ),
         "release-readiness.yml": (
             ("ci_run_id", readiness_workflow),
@@ -144,30 +134,18 @@ def _workflow_contract(root: Path) -> str:
         ),
         "release-build.yml": tuple((platform, build) for platform in EXPECTED_PLATFORMS)
         + (
-            ("macos-15-intel", build),
             ("windows-11-arm", build),
             ("ubuntu-24.04-arm", build),
             ("prepare_desktop_bundle.ps1", build),
             ("desktop_install_windows_smoke.ps1", build),
-            ("prepare_desktop_bundle_macos.py", build),
-            ("desktop_install_macos_smoke.sh", build),
             ("desktop_artifacts", build),
             ('refs/tags/$tag', build),
             ("webcodex-desktop-v$env:VERSION-$env:WEBCODEX_RELEASE_PLATFORM-setup.exe", build),
-            ("webcodex-desktop-v$VERSION-$WEBCODEX_RELEASE_PLATFORM.dmg", build),
             ('desktop_dist="$GITHUB_WORKSPACE/dist"', build),
             ('$installerPath = Join-Path $desktopDist $installerName', build),
             ("DESKTOP_INSTALLER_PATH=$installerPath", build),
-            ('--dmg "${{ steps.desktop_dmg.outputs.path }}"', build),
             ("-Installer $env:DESKTOP_INSTALLER_PATH", build),
-            ("dist/webcodex-desktop-*.dmg", build),
             ("dist/webcodex-desktop-*-${{ matrix.platform }}-setup.exe", build),
-            ('bash scripts/macos_sign_runner.sh target/release/webcodex-runner "$APPLE_SIGNING_IDENTITY" "$WEBCODEX_MACOS_SIGNING_MODE"', build),
-            ("macos_finalize_desktop.sh", build),
-            ("macos_ci_signing_setup.sh", build),
-            ("macos_finalize_dmg.sh", build),
-            ("public release requires persistent signing identity", build),
-            ('expected_notarized = expected_signing == "developer-id"', build),
             ("  preflight:", build),
             ("Fail fast on deterministic release contracts", build),
             ("bash scripts/release_check.sh --static-only", build),
@@ -180,6 +158,7 @@ def _workflow_contract(root: Path) -> str:
         ),
         "release-desktop-darwin-x64.yml": (
             ("types: [published]", intel_desktop),
+            ("if: ${{ false }}", intel_desktop),
             ("workflow_dispatch:", intel_desktop),
             ("macos-15-intel", intel_desktop),
             ("contents: write", intel_desktop),
@@ -217,6 +196,17 @@ def _workflow_contract(root: Path) -> str:
     leaked = [token for token in forbidden_daily if token in ci]
     if leaked:
         raise DoctorError(f"ordinary CI regained extended-native lanes: {', '.join(leaked)}")
+    if not all((
+        "  test-macos-core:\n    needs: changes\n" in ci,
+        "  test-macos-desktop:\n    needs: changes\n    if: ${{ false }}" in ci,
+        "NEEDS_CORE: 'false'" in ci,
+        "NEEDS_DESKTOP: 'false'" in ci,
+        "  macos-intel:\n    needs: source\n" in extended,
+        'test "$MACOS_INTEL_RESULT" = skipped' in extended,
+        "  macos:\n    needs: prepare\n" in build,
+        "  assemble:\n    needs: [prepare, linux, windows, unified-native, runtime-native]" in build,
+    )):
+        raise DoctorError("macOS decommission or Linux/Windows release gate is missing")
     if "packages: write" in readiness_workflow or "actions/upload-artifact" in readiness_workflow:
         raise DoctorError("release-readiness gained publication/upload authority")
     if "prepare_desktop_bundle.ps1" in readiness_workflow or "tauri" in readiness_workflow.lower():
@@ -232,7 +222,7 @@ def _workflow_contract(root: Path) -> str:
             "disposable CI unexpectedly depends on Apple release-signing credentials: "
             + ", ".join(leaked_apple_secrets)
         )
-    return "main/release-branch CI, precomputed release-source evidence, persistent macOS release signing, and tag-bound authoritative build contracts are consistent"
+    return "main/release CI and extended macOS lanes are disabled; Linux/Windows source evidence and tag-bound release gates remain enforced"
 
 
 def _compile_verifiers(root: Path) -> str:
@@ -295,7 +285,7 @@ def run_doctor(
     checks: list[dict] = []
 
     _record(checks, "required-tools", _require_tools)
-    _record(checks, "six-platform-contract", lambda: _platform_contract(source_root))
+    _record(checks, "linux-windows-platform-contract", lambda: _platform_contract(source_root))
     _record(checks, "version-contract", lambda: _version_contract(source_root, release_version))
     _record(checks, "workflow-contract", lambda: _workflow_contract(source_root))
     _record(checks, "python-verifiers", lambda: _compile_verifiers(source_root))

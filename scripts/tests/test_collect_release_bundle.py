@@ -15,7 +15,7 @@ from scripts import collect_release_bundle as collector
 
 SOURCE_SHA = "a" * 40
 RUN_ID = 123456
-VERSION = "0.4.3"
+VERSION = "0.5.0"
 SOURCE_REF = f"release/v{VERSION}"
 
 
@@ -75,7 +75,7 @@ def _write_bundle(root: Path, tag: str, build_kind: str, *, unified: bool = Fals
                 "version": VERSION,
                 "source_sha": SOURCE_SHA,
                 "source_workflow_run_id": RUN_ID,
-                "source_workflow_ref": f"{collector.DEFAULT_REPO}/.github/workflows/release-build.yml@refs/tags/v{VERSION}" if guarded else "test/.github/workflows/release-build.yml@refs/tags/v0.4.3",
+                "source_workflow_ref": f"{collector.DEFAULT_REPO}/.github/workflows/release-build.yml@refs/tags/v{VERSION}" if guarded else f"test/.github/workflows/release-build.yml@refs/tags/v{VERSION}",
                 **({"artifacts": {"webcodex": {"build_info": guarded_cli_info, "build_info_sha256": hashlib.sha256(json.dumps(guarded_cli_info, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}}} if guarded and platform.startswith("win32-") else {}),
                 "platform": platform,
             }).encode()
@@ -346,10 +346,7 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(summary["artifacts"], hashes)
             self.assertEqual(summary["build_kind"], "release")
             self.assertNotIn("darwin-x64", summary["desktop_artifacts"])
-            self.assertEqual(
-                summary["desktop_artifacts"]["darwin-arm64"]["filename"],
-                f"webcodex-desktop-v{VERSION}-darwin-arm64.dmg",
-            )
+            self.assertNotIn("darwin-arm64", summary["desktop_artifacts"])
             self.assertEqual(
                 summary["desktop_artifacts"]["win32-x64"]["filename"],
                 f"webcodex-desktop-v{VERSION}-win32-x64-setup.exe",
@@ -364,7 +361,7 @@ class BundleTests(unittest.TestCase):
             root = Path(temp)
             stem, _hashes = _write_bundle(root, f"v{VERSION}", "release")
             metadata = json.loads((root / "release-build.json").read_text(encoding="utf-8"))
-            desktop_name = metadata["desktop_artifacts"]["darwin-arm64"]["filename"]
+            desktop_name = metadata["desktop_artifacts"]["win32-arm64"]["filename"]
             (root / desktop_name).unlink()
             with self.assertRaises(collector.CollectionError):
                 collector.verify_bundle_directory(
@@ -381,7 +378,7 @@ class BundleTests(unittest.TestCase):
             root = Path(temp)
             stem, _hashes = _write_bundle(root, f"v{VERSION}", "release")
             metadata = json.loads((root / "release-build.json").read_text(encoding="utf-8"))
-            desktop_name = metadata["desktop_artifacts"]["darwin-arm64"]["filename"]
+            desktop_name = metadata["desktop_artifacts"]["win32-arm64"]["filename"]
             (root / desktop_name).write_bytes(b"drifted-dmg")
             with self.assertRaises(collector.CollectionError):
                 collector.verify_bundle_directory(
@@ -399,9 +396,9 @@ class BundleTests(unittest.TestCase):
             stem, _hashes = _write_bundle(root, f"v{VERSION}", "release")
             metadata_path = root / "release-build.json"
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            item = metadata["desktop_artifacts"]["darwin-arm64"]
+            item = metadata["desktop_artifacts"]["win32-arm64"]
             old_name = item["filename"]
-            bad_name = f"webcodex-desktop-v{VERSION}-macos-arm64.dmg"
+            bad_name = f"webcodex-desktop-v{VERSION}-win32-arm64-invalid.exe"
             (root / old_name).rename(root / bad_name)
             item["filename"] = bad_name
             metadata_path.write_text(json.dumps(metadata) + "\n", encoding="utf-8")

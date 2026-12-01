@@ -72,6 +72,9 @@ jobs:
 
   macos-intel:
     needs: source
+    # macOS execution is decommissioned repo-wide. Keep the historical job
+    # as a stable skipped context; never allocate a Mac host.
+    if: ${{ false }}
     runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
@@ -335,6 +338,8 @@ jobs:
           WINDOWS_ARM64_RESULT: ${{ needs.windows-arm64.result }}
         run: |
           set -euo pipefail
-          for result in "$SOURCE_RESULT" "$LINUX_ARM64_RESULT" "$MACOS_INTEL_RESULT" "$WINDOWS_ARM64_RESULT"; do
+          for result in "$SOURCE_RESULT" "$LINUX_ARM64_RESULT" "$WINDOWS_ARM64_RESULT"; do
             test "$result" = success
           done
+          # A missing/skipped Mac lane is intentional; running it is forbidden.
+          test "$MACOS_INTEL_RESULT" = skipped

@@ -16,7 +16,7 @@ from scripts import release_publication as publication
 SOURCE = "a" * 40
 REQUEST = "rb_" + "b" * 24
 RUN_ID = 123456
-VERSION = "0.4.3"
+VERSION = "0.5.0"
 TAG = f"v{VERSION}"
 SOURCE_REF = f"release/v{VERSION}"
 
@@ -634,9 +634,9 @@ class DraftVerificationTests(unittest.TestCase):
                     timeout=5,
                 )
             self.assertTrue(summary["draft"])
-            self.assertEqual(len(summary["assets"]), 10)
+            self.assertEqual(len(summary["assets"]), 7)
 
-            desktop_name = meta["desktop_artifacts"]["darwin-arm64"]["filename"]
+            desktop_name = meta["desktop_artifacts"]["win32-arm64"]["filename"]
             desktop_asset = next(asset for asset in release["assets"] if asset["name"] == desktop_name)
             desktop_asset["digest"] = "sha256:" + "0" * 64
             with mock.patch.object(publication.collector, "resolve_github_token", return_value="fake"), mock.patch.object(
@@ -725,26 +725,22 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("run-name: Release build ${{ inputs.tag }} ${{ inputs.request_id }}", workflow)
         self.assertIn("^rb_[0-9a-f]{24}$", workflow)
         self.assertIn("default: manual", workflow)
-        self.assertIn("platform: darwin-x64", workflow)
-        self.assertIn("runner: macos-15-intel", workflow)
-        self.assertIn("rust_host: x86_64-apple-darwin", workflow)
+        # Legacy Mac source may remain, but its release job is not admitted.
+        self.assertIn("  macos:\n    needs: prepare\n", workflow)
+        self.assertIn("    if: ${{ false }}", workflow)
         self.assertNotIn('rustc -vV | grep -Fxq "host:', workflow)
         self.assertNotIn('file "$binary" | grep -Fq "$EXPECTED_FILE_ARCH"', workflow)
 
-    def test_public_macos_release_requires_persistent_signing_and_finalization(self) -> None:
-        for path in ("release-build.yml", "release-desktop-darwin-x64.yml"):
-            workflow = Path(".github/workflows", path).read_text()
-            self.assertIn("macos_ci_signing_setup.sh", workflow)
-            self.assertIn("vars.MACOS_SIGNING_MODE || 'self-signed'", workflow)
-            self.assertIn("vars.MACOS_CERTIFICATE_SHA1", workflow)
-            self.assertIn("secrets.MACOS_SIGNING_P12", workflow)
-            self.assertIn("macos_finalize_dmg.sh", workflow)
-            self.assertIn("security delete-keychain", workflow)
-            self.assertIn("if: always()", workflow)
-            self.assertNotIn('export APPLE_SIGNING_IDENTITY="-"', workflow)
-        primary = Path(".github/workflows/release-build.yml").read_text()
-        self.assertIn("macos_finalize_desktop.sh", primary)
-        self.assertIn("public release requires persistent signing identity", primary)
+    def test_public_macos_release_jobs_are_inert_repository_wide(self) -> None:
+        primary = Path(".github/workflows/release-build.yml").read_text(encoding="utf-8")
+        supplemental = Path(".github/workflows/release-desktop-darwin-x64.yml").read_text(encoding="utf-8")
+        self.assertIn("  macos:\n    needs: prepare\n", primary)
+        self.assertIn("    if: ${{ false }}", primary)
+        self.assertIn("  resolve:\n", supplemental)
+        self.assertIn("    if: ${{ false }}", supplemental)
+        assemble = primary.split("  assemble:\n", 1)[1]
+        self.assertNotIn("needs.macos.result", assemble)
+        self.assertNotIn("darwin-", assemble)
 
     def test_supplemental_macos_intel_uses_machine_build_identity(self) -> None:
         supplemental = Path(".github/workflows/release-desktop-darwin-x64.yml").read_text(encoding="utf-8")

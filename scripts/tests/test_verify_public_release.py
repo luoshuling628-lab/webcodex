@@ -79,7 +79,7 @@ class ManifestTests(unittest.TestCase):
             "binaries": list(verifier.BINARIES),
             "artifacts": {
                 platform: {"url": verifier.expected_artifact_url(version, platform), "sha256": "a" * 64}
-                for platform in verifier.PLATFORMS
+                for platform in verifier.platforms_for_version(version)
             },
             "installers": {
                 target: {
@@ -91,14 +91,14 @@ class ManifestTests(unittest.TestCase):
                     "source_manifest_url": f"https://github.com/{verifier.REPO}/releases/download/v{version}/{verifier.canonical_source_manifest_name(version, platform)}",
                     "source_manifest_sha256": "c" * 64,
                 }
-                for target, (platform, package_format) in verifier.INSTALLER_TARGETS.items()
+                for target, (platform, package_format) in verifier.installer_targets_for_version(version).items()
             },
         }
         validated = verifier.validate_public_installers(manifest, version)
-        self.assertEqual(set(validated), set(verifier.INSTALLER_TARGETS))
-        names = [verifier.canonical_archive_name(version, platform) for platform in verifier.PLATFORMS]
-        names += [verifier.canonical_installer_name(version, target) for target in verifier.INSTALLER_TARGETS]
-        names += [verifier.canonical_source_manifest_name(version, platform) for platform in verifier.PLATFORMS]
+        self.assertEqual(set(validated), set(verifier.installer_targets_for_version(version)))
+        names = [verifier.canonical_archive_name(version, platform) for platform in verifier.platforms_for_version(version)]
+        names += [verifier.canonical_installer_name(version, target) for target in verifier.installer_targets_for_version(version)]
+        names += [verifier.canonical_source_manifest_name(version, platform) for platform in verifier.platforms_for_version(version)]
         names += ["SHA256SUMS", "manifest.json"]
         release = {
             "tag_name": f"v{version}", "draft": False, "prerelease": False,
@@ -113,12 +113,13 @@ class ManifestTests(unittest.TestCase):
 
     def test_unified_installer_checksums_are_included_only_for_the_complete_set(self) -> None:
         version = "0.3.8"
-        filenames = [verifier.canonical_archive_name(version, platform) for platform in verifier.PLATFORMS]
-        filenames += [verifier.canonical_installer_name(version, target) for target in verifier.INSTALLER_TARGETS]
-        filenames += [verifier.canonical_source_manifest_name(version, platform) for platform in verifier.PLATFORMS]
+        filenames = [verifier.canonical_archive_name(version, platform) for platform in verifier.platforms_for_version(version)]
+        filenames += [verifier.canonical_installer_name(version, target) for target in verifier.installer_targets_for_version(version)]
+        filenames += [verifier.canonical_source_manifest_name(version, platform) for platform in verifier.platforms_for_version(version)]
         filenames.append("manifest.json")
         text = "\n".join(f"{'a' * 64}  {name}" for name in filenames) + "\n"
-        self.assertEqual(len(verifier.parse_sha256sums(text, version, unified_installers=True)), 21)
+        self.assertEqual(len(verifier.parse_sha256sums(text, version, unified_installers=True)),
+                         len(verifier.platforms_for_version(version)) * 2 + len(verifier.installer_targets_for_version(version)) + 1)
         with self.assertRaises(verifier.VerificationError):
             verifier.parse_sha256sums(text, version)
 
@@ -132,14 +133,31 @@ class ManifestTests(unittest.TestCase):
                     "url": verifier.expected_artifact_url(version, platform),
                     "sha256": "a" * 64,
                 }
-                for platform in verifier.PLATFORMS
+                for platform in verifier.platforms_for_version(version)
             },
         }
         validated = verifier.validate_public_manifest(manifest, version)
-        self.assertEqual(set(validated), set(verifier.PLATFORMS))
+        self.assertEqual(set(validated), set(verifier.platforms_for_version(version)))
         del manifest["artifacts"]["win32-arm64"]
         with self.assertRaises(verifier.VerificationError):
             verifier.validate_public_manifest(manifest, version)
+
+    def test_published_v0_4_6_uses_six_platforms_and_eight_full_installers(self) -> None:
+        version = "0.4.6"
+        self.assertEqual(len(verifier.platforms_for_version(version)), 6)
+        self.assertEqual(len(verifier.installer_targets_for_version(version)), 8)
+        self.assertIn("darwin-arm64", verifier.platforms_for_version(version))
+        self.assertIn("darwin-arm64-pkg", verifier.installer_targets_for_version(version))
+        self.assertEqual(
+            verifier.desktop_platforms_for_version(version),
+            verifier.PUBLISHED_PRIMARY_DESKTOP_PLATFORMS,
+        )
+        self.assertEqual(
+            verifier.supplemental_desktop_platforms_for_version(version),
+            verifier.PUBLISHED_SUPPLEMENTAL_DESKTOP_PLATFORMS,
+        )
+        self.assertEqual(len(verifier.platforms_for_version("0.5.0")), 4)
+        self.assertEqual(len(verifier.installer_targets_for_version("0.5.0")), 6)
 
     def test_existing_server_image_release_record_preserves_immutable_deployment_source(self) -> None:
         version = "0.3.8"
@@ -217,7 +235,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_github_assets_allow_image_metadata_without_breaking_historical_releases(self) -> None:
         version = "0.3.8"
-        names = [verifier.canonical_archive_name(version, platform) for platform in verifier.PLATFORMS]
+        names = [verifier.canonical_archive_name(version, platform) for platform in verifier.platforms_for_version(version)]
         names.append("SHA256SUMS")
         release = {
             "tag_name": f"v{version}",
@@ -247,7 +265,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_github_assets_reject_partial_server_deployment_set(self) -> None:
         version = "0.3.8"
-        names = [verifier.canonical_archive_name(version, platform) for platform in verifier.PLATFORMS]
+        names = [verifier.canonical_archive_name(version, platform) for platform in verifier.platforms_for_version(version)]
         names.extend(["SHA256SUMS", verifier.SERVER_IMAGE_METADATA])
         release = {
             "tag_name": f"v{version}",
@@ -265,9 +283,9 @@ class ManifestTests(unittest.TestCase):
         version = "0.3.8"
         text = "\n".join(
             f"{'a' * 64}  {verifier.canonical_archive_name(version, platform)}"
-            for platform in verifier.PLATFORMS
+            for platform in verifier.platforms_for_version(version)
         ) + "\n"
-        self.assertEqual(len(verifier.parse_sha256sums(text, version)), len(verifier.PLATFORMS))
+        self.assertEqual(len(verifier.parse_sha256sums(text, version)), len(verifier.platforms_for_version(version)))
         with self.assertRaises(verifier.VerificationError):
             verifier.parse_sha256sums(text + text.splitlines()[0] + "\n", version)
 
@@ -275,7 +293,7 @@ class ManifestTests(unittest.TestCase):
 class DesktopReleaseTests(unittest.TestCase):
     @staticmethod
     def _release(version: str, *, desktop_platforms: tuple[str, ...] = ()) -> dict:
-        names = [verifier.canonical_archive_name(version, platform) for platform in verifier.PLATFORMS]
+        names = [verifier.canonical_archive_name(version, platform) for platform in verifier.platforms_for_version(version)]
         names.append("SHA256SUMS")
         names.extend(verifier.canonical_desktop_name(version, platform) for platform in desktop_platforms)
         desktop_urls = {
@@ -335,27 +353,26 @@ class DesktopReleaseTests(unittest.TestCase):
 
     def test_0_4_3_moves_intel_desktop_to_optional_supplemental_pair(self) -> None:
         version = "0.4.3"
-        self.assertEqual(verifier.desktop_platforms_for_version(version), verifier.PRIMARY_DESKTOP_PLATFORMS)
+        self.assertEqual(verifier.desktop_platforms_for_version(version), verifier.PUBLISHED_PRIMARY_DESKTOP_PLATFORMS)
         self.assertEqual(
             verifier.supplemental_desktop_platforms_for_version(version),
-            verifier.SUPPLEMENTAL_DESKTOP_PLATFORMS,
+            verifier.PUBLISHED_SUPPLEMENTAL_DESKTOP_PLATFORMS,
         )
-        release = self._release(version, desktop_platforms=verifier.PRIMARY_DESKTOP_PLATFORMS)
+        release = self._release(version, desktop_platforms=verifier.PUBLISHED_PRIMARY_DESKTOP_PLATFORMS)
         validated = verifier.validate_github_assets(release, version)
         intel_name = verifier.canonical_desktop_name(version, "darwin-x64")
         checksum_name = verifier.canonical_desktop_checksum_name(version, "darwin-x64")
         self.assertNotIn(intel_name, validated)
 
+        # Published v0.4.x Intel DMG/checksum remain optional and externally verifiable.
         release["assets"].extend(
             [
                 {
-                    "name": intel_name,
-                    "state": "uploaded",
+                    "name": intel_name, "state": "uploaded",
                     "browser_download_url": verifier.expected_desktop_url(version, "darwin-x64"),
                 },
                 {
-                    "name": checksum_name,
-                    "state": "uploaded",
+                    "name": checksum_name, "state": "uploaded",
                     "browser_download_url": verifier.expected_desktop_checksum_url(version, "darwin-x64"),
                 },
             ]
@@ -363,11 +380,27 @@ class DesktopReleaseTests(unittest.TestCase):
         validated = verifier.validate_github_assets(release, version)
         self.assertIn(intel_name, validated)
         self.assertIn(checksum_name, validated)
-
         release["assets"] = [asset for asset in release["assets"] if asset["name"] != checksum_name]
         validated = verifier.validate_github_assets(release, version)
         self.assertIn(intel_name, validated)
-        self.assertNotIn(checksum_name, validated)
+
+    def test_v0_5_release_is_windows_linux_only(self) -> None:
+        version = "0.5.0"
+        self.assertEqual(verifier.platforms_for_version(version), verifier.PLATFORMS)
+        self.assertEqual(set(verifier.installer_targets_for_version(version)), set(verifier.INSTALLER_TARGETS))
+        self.assertEqual(verifier.desktop_platforms_for_version(version), verifier.PRIMARY_DESKTOP_PLATFORMS)
+        self.assertEqual(verifier.supplemental_desktop_platforms_for_version(version), ())
+        release = self._release(version, desktop_platforms=verifier.PRIMARY_DESKTOP_PLATFORMS)
+        verifier.validate_github_assets(release, version)
+        # Fail closed on unexpected macOS artifacts in new release bundles.
+        release["assets"].append({
+            "name": verifier.canonical_archive_name(version, "darwin-arm64"),
+            "state": "uploaded",
+            "browser_download_url": verifier.expected_artifact_url(version, "darwin-arm64"),
+        })
+        with self.assertRaises(verifier.VerificationError):
+            verifier.validate_github_assets(release, version)
+
 
     def test_0_4_0_missing_darwin_arm64_is_rejected(self) -> None:
         present = tuple(platform for platform in verifier.LEGACY_DESKTOP_PLATFORMS if platform != "darwin-arm64")
@@ -386,10 +419,10 @@ class DesktopReleaseTests(unittest.TestCase):
         self.assertTrue(verifier.desktop_required("1.0.0"))
         self.assertEqual(verifier.desktop_platforms_for_version("0.4.1"), verifier.LEGACY_DESKTOP_PLATFORMS)
         self.assertEqual(verifier.desktop_platforms_for_version("0.4.2-rc.1"), verifier.DESKTOP_PLATFORMS)
-        self.assertEqual(verifier.desktop_platforms_for_version("0.4.3"), verifier.PRIMARY_DESKTOP_PLATFORMS)
+        self.assertEqual(verifier.desktop_platforms_for_version("0.4.3"), verifier.PUBLISHED_PRIMARY_DESKTOP_PLATFORMS)
         self.assertEqual(
             verifier.supplemental_desktop_platforms_for_version("0.4.3"),
-            verifier.SUPPLEMENTAL_DESKTOP_PLATFORMS,
+            verifier.PUBLISHED_SUPPLEMENTAL_DESKTOP_PLATFORMS,
         )
 
     def test_sha256sums_uses_versioned_desktop_platform_contract(self) -> None:
@@ -397,11 +430,13 @@ class DesktopReleaseTests(unittest.TestCase):
             ("0.4.0", verifier.LEGACY_DESKTOP_PLATFORMS, 9),
             ("0.4.1", verifier.LEGACY_DESKTOP_PLATFORMS, 9),
             ("0.4.2", verifier.DESKTOP_PLATFORMS, 10),
-            ("0.4.3", verifier.PRIMARY_DESKTOP_PLATFORMS, 9),
+            ("0.4.3", verifier.PUBLISHED_PRIMARY_DESKTOP_PLATFORMS, 9),
+            ("0.4.6", verifier.PUBLISHED_PRIMARY_DESKTOP_PLATFORMS, 9),
+            ("0.5.0", verifier.PRIMARY_DESKTOP_PLATFORMS, 6),
         ):
             archive_lines = [
                 f"{'a' * 64}  {verifier.canonical_archive_name(version, platform)}"
-                for platform in verifier.PLATFORMS
+                for platform in verifier.platforms_for_version(version)
             ]
             desktop_lines = [
                 f"{'b' * 64}  {verifier.canonical_desktop_name(version, platform)}"

@@ -19,10 +19,10 @@ except ImportError:
     import package_unified_installer as packaging
 
 ROOT = Path(__file__).resolve().parent.parent
-RUNTIME_PLATFORMS = ("linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "win32-x64", "win32-arm64")
+RUNTIME_PLATFORMS = ("linux-x64", "linux-arm64", "win32-x64", "win32-arm64")
 PLATFORMS = RUNTIME_PLATFORMS
-PRIMARY_DESKTOP_PLATFORMS = ("darwin-arm64", "win32-x64", "win32-arm64")
-LEGACY_DESKTOP_PLATFORMS = ("darwin-x64", *PRIMARY_DESKTOP_PLATFORMS)
+PRIMARY_DESKTOP_PLATFORMS = ("win32-x64", "win32-arm64")
+LEGACY_DESKTOP_PLATFORMS = PRIMARY_DESKTOP_PLATFORMS
 SUPPLEMENTAL_DESKTOP_FIRST_VERSION = (0, 4, 3)
 BINARIES = ("webcodex", "webcodex-server", "webcodex-runner")
 INSTALLER_TARGETS = {
@@ -30,8 +30,6 @@ INSTALLER_TARGETS = {
     "linux-x64-rpm": ("linux-x64", "rpm"),
     "linux-arm64-deb": ("linux-arm64", "deb"),
     "linux-arm64-rpm": ("linux-arm64", "rpm"),
-    "darwin-x64-pkg": ("darwin-x64", "pkg"),
-    "darwin-arm64-pkg": ("darwin-arm64", "pkg"),
     "win32-x64-exe": ("win32-x64", "exe"),
     "win32-arm64-exe": ("win32-arm64", "exe"),
 }
@@ -394,8 +392,18 @@ def main() -> int:
         # The same retained bytes serve npm, the download page, and Desktop.
         # Legacy runtime-only manifests remain outside the public asset set.
         checksum_lines.append(f"{sha256(manifest_path)}  manifest.json")
-    if runtime_installers and len(checksum_lines) + 1 != 32:
-        raise SystemExit("Runtime release requires exactly 32 primary checksum records including Runtime contract")
+    if runtime_installers:
+        # Four runtime archives, six Full installers, two Windows Desktop
+        # candidates, Full/v2 manifests, two Linux Runtime sources and four
+        # Runtime installers; plus the separately assembled Runtime manifest.
+        expected_count = (2 * len(RUNTIME_PLATFORMS) + len(INSTALLER_TARGETS)
+                          + len(desktop_platforms_for_version(version)) + 1
+                          + 2 + len(runtime_contract.RUNTIME_TARGETS) + 1 + 1)
+        if len(checksum_lines) + 1 != expected_count:
+            raise SystemExit(
+                f"Runtime release requires exactly {expected_count} primary "
+                "checksum records including Runtime contract"
+            )
     atomic_write(args.output_dir / "SHA256SUMS", "\n".join(checksum_lines) + "\n")
 
     print(f"release metadata prepared for {version}")
