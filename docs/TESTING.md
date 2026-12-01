@@ -21,7 +21,7 @@ with the dogfood profile and default production features, without test/dev featu
 unification. Workspace warnings fail the gate; dependency lint policy is unchanged.
 Compiler diagnostics stream to the console and a bounded result is saved under
 `target/ci-build-reports/`. Each invocation runs once: it never retries a failure.
-Linux tooling and the native Windows/macOS core lanes own this check. To validate
+Linux tooling and the native Windows Core lane own this check. Historical macOS Core is hard-skipped. To validate
 actual linkable binaries too, use `cargo build --locked --workspace --bins --profile dogfood`.
 
 For a flaky failure, retain the original run/job log and distinguish an invalid
@@ -35,8 +35,7 @@ Executable-format probes use a checked-in executable fixture so unrelated concur
 forks cannot inherit a test-created writable handle to that executable.
 
 On macOS, `bash scripts/macos_finalize_dmg.sh --preflight` exercises native image
-create/attach/read/detach before expensive builds in ordinary Desktop CI, extended
-native readiness, and release jobs. It does not sign, install, publish, or use keys.
+create/attach/read/detach for historical v0.4.x DMG investigations only. Native Mac DMG preflight is not part of v0.5+ CI, readiness or release builds. It does not sign, install, publish, or use keys.
 Finalization leaves native command diagnostics visible (no `-quiet`), reports the
 failing stage and exit status, and preserves the original DMG until its verified
 replacement is ready. Small stage/disk-space reports live in `target/dmg-diagnostics/`
@@ -329,8 +328,8 @@ The lanes above define test semantics; workflows decide when to run them.
   `test-linux-tooling` run for every pull request, every merge-queue candidate, and
   every push to `main`, including owner-authored PRs. They start in parallel with `contract` rather than
   waiting for unrelated frontend/static work. Native child lanes likewise wait only
-  for the cheap `changes` classifier, while the stable macOS/Windows/native aggregates
-  retain the mandatory `contract` gate. Merge-group candidates use the exact
+  for the cheap `changes` classifier, while stable macOS/Windows/native aggregates
+  retain the mandatory `contract` gate; macOS children must be skipped and their aggregate validates that exact skip. Merge-group candidates use the exact
   GitHub-provided synthetic base/head range and fetch the synthetic head by ref when
   needed; an unavailable merge-group diff fails closed to the complete native matrix.
   Pushes to `main`, external-contributor PRs, and owner PRs carrying `run-ci` also
@@ -338,8 +337,8 @@ The lanes above define test semantics; workflows decide when to run them.
   Real-process and timing-sensitive ignored tests are deliberately outside ordinary
   CI, including full-native overrides: run them explicitly when changing their
   lifecycle boundary or investigating platform behavior. Computer, platform-specific,
-  Desktop, npm, packaging, signing, and release surfaces retain their existing
-  independent deterministic lanes. The stable `test-macos`,
+  Desktop, npm, Linux/Windows packaging, and release surfaces retain their
+  independent deterministic lanes. Mac runners are explicitly disabled and a cross-workflow regression scan rejects any new active Mac runner. The stable `test-macos`,
   `test-windows`, and `test-native` aggregates resolve in non-cancelled workflows and verify each child
   lane is `success` when required or `skipped` when not required, avoiding a skipped
   required-check context that could leave branch protection pending.
@@ -373,7 +372,7 @@ The lanes above define test semantics; workflows decide when to run them.
   classification. The complete `cargo check --workspace --all-targets` pass is
   reserved for pushes to `main`, external-contributor PRs, and explicit `run-ci` PRs;
   ordinary owner PRs already pay for the package-sharded Rust test compilation and do
-  not repeat that broad compile-only pass. macOS and Windows native jobs compile Runner,
+  not repeat that broad compile-only pass. Windows native jobs compile Runner,
   LSP, and Computer with `--features runner-real-process-tests` and keep deterministic
   native coverage, but they do not execute ignored real-process groups. Process-tree,
   detached-supervisor, shell timeout/stop, PowerShell stdin EOF, fake-SSH lifecycle,
