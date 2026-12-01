@@ -186,7 +186,35 @@ class PathRiskFixtureTests(unittest.TestCase):
             with self.subTest(path=path):
                 result = classify(path)
                 self.assertEqual(result["needs_windows_runner"], "true")
-                self.assertEqual(result["needs_macos"], "true")
+                self.assertEqual(
+                    result["needs_macos"],
+                    "false" if "coding_agent" in path else "true",
+                )
+
+    def test_generic_acp_model_wire_needs_windows_linux_but_not_mac_runner(self) -> None:
+        for path in (
+            "crates/webcodex-runner/src/webcodex_runner/coding_agent.rs",
+            "crates/webcodex-runner/src/webcodex_runner/coding_agent/run.rs",
+            "crates/webcodex-runner/src/webcodex_runner/coding_agent/tests/protocol.rs",
+            "crates/webcodex-runner/src/webcodex_runner/coding_agent/tests/model_gateway.rs",
+        ):
+            with self.subTest(path=path):
+                result = classify(path)
+                self.assertEqual(result["needs_windows_runner"], "true")
+                self.assertEqual(result["needs_macos"], "false")
+                self.assertEqual(result["needs_full_native"], "false")
+                self.assertIn("acp-windows-linux-host", result["categories"])
+        # Platform-specific ACP code is not exempt. Preserve the existing
+        # counterpart and release gates for actual macOS/Windows targets.
+        mac = classify("crates/webcodex-runner/src/webcodex_runner/coding_agent/macos.rs")
+        self.assertEqual(mac["needs_macos"], "true")
+        win = classify("crates/webcodex-runner/src/webcodex_runner/coding_agent/windows.rs")
+        self.assertEqual(win["needs_macos"], "true")
+        cfg = risk.classify_changes(
+            [risk.Change(status="M", path="crates/webcodex-runner/src/webcodex_runner/coding_agent/run.rs")],
+            '#[cfg(target_os = "macos")]',
+        ).outputs()
+        self.assertEqual(cfg["needs_macos"], "true")
 
     def test_windows_installer_and_npm_package_choose_windows_package_lanes(self) -> None:
         desktop = classify("scripts/desktop_install_windows_smoke.ps1")
