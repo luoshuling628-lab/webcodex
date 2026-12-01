@@ -20,7 +20,11 @@ from typing import BinaryIO
 
 REPO = "yyjeqhc/webcodex"
 PACKAGE = "@yyjeqhc/webcodex"
+# Current releases no longer build macOS. Previously published artifacts
+# retain their immutable six-platform contracts for read-only verification.
 PLATFORMS = ("linux-x64", "linux-arm64", "win32-x64", "win32-arm64")
+PUBLISHED_PLATFORMS = ("linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "win32-x64", "win32-arm64")
+MACOS_RELEASE_LAST_SERIES = (0, 4)
 INSTALLER_TARGETS = {
     "linux-x64-deb": ("linux-x64", "deb"),
     "linux-x64-rpm": ("linux-x64", "rpm"),
@@ -29,11 +33,19 @@ INSTALLER_TARGETS = {
     "win32-x64-exe": ("win32-x64", "exe"),
     "win32-arm64-exe": ("win32-arm64", "exe"),
 }
+PUBLISHED_INSTALLER_TARGETS = {
+    **dict(list(INSTALLER_TARGETS.items())[:4]),
+    "darwin-x64-pkg": ("darwin-x64", "pkg"),
+    "darwin-arm64-pkg": ("darwin-arm64", "pkg"),
+    **dict(list(INSTALLER_TARGETS.items())[4:]),
+}
 BINARIES = ("webcodex", "webcodex-server", "webcodex-runner")
 LEGACY_DESKTOP_PLATFORMS = ("darwin-x64", "darwin-arm64", "win32-x64")
 DESKTOP_PLATFORMS = (*LEGACY_DESKTOP_PLATFORMS, "win32-arm64")
 PRIMARY_DESKTOP_PLATFORMS = ("win32-x64", "win32-arm64")
 SUPPLEMENTAL_DESKTOP_PLATFORMS = ()
+PUBLISHED_PRIMARY_DESKTOP_PLATFORMS = ("darwin-arm64", "win32-x64", "win32-arm64")
+PUBLISHED_SUPPLEMENTAL_DESKTOP_PLATFORMS = ("darwin-x64",)
 DESKTOP_FIRST_VERSION = "0.4.0"
 WINDOWS_ARM64_DESKTOP_FIRST_VERSION = "0.4.2"
 SUPPLEMENTAL_DESKTOP_FIRST_VERSION = "0.4.3"
@@ -119,7 +131,7 @@ def canonical_desktop_name(version: str, platform: str) -> str:
 
 def canonical_installer_name(version: str, target: str) -> str:
     try:
-        platform, package_format = INSTALLER_TARGETS[target]
+        platform, package_format = installer_targets_for_version(version)[target]
     except KeyError as exc:
         raise VerificationError(f"unsupported installer target: {target!r}") from exc
     return f"webcodex-unified-v{version}-{platform}.{package_format}"
@@ -160,6 +172,16 @@ def _semver_parts(value: str) -> tuple[tuple[int, int, int], tuple[str, ...] | N
     return (major, minor, patch), tuple(prerelease.split(".")) if separator else None
 
 
+def platforms_for_version(version: str) -> tuple[str, ...]:
+    core, _ = _semver_parts(version)
+    return PUBLISHED_PLATFORMS if core[:2] <= MACOS_RELEASE_LAST_SERIES else PLATFORMS
+
+
+def installer_targets_for_version(version: str) -> dict[str, tuple[str, str]]:
+    core, _ = _semver_parts(version)
+    return PUBLISHED_INSTALLER_TARGETS if core[:2] <= MACOS_RELEASE_LAST_SERIES else INSTALLER_TARGETS
+
+
 def desktop_required(version: str) -> bool:
     version_core, _ = _semver_parts(version)
     desktop_first_core, _ = _semver_parts(DESKTOP_FIRST_VERSION)
@@ -171,8 +193,10 @@ def desktop_platforms_for_version(version: str) -> tuple[str, ...]:
         return ()
     version_core, _ = _semver_parts(version)
     supplemental_first_core, _ = _semver_parts(SUPPLEMENTAL_DESKTOP_FIRST_VERSION)
-    if version_core >= supplemental_first_core:
+    if version_core >= (0, 5, 0):
         return PRIMARY_DESKTOP_PLATFORMS
+    if version_core >= supplemental_first_core:
+        return PUBLISHED_PRIMARY_DESKTOP_PLATFORMS
     arm64_first_core, _ = _semver_parts(WINDOWS_ARM64_DESKTOP_FIRST_VERSION)
     if version_core >= arm64_first_core:
         return DESKTOP_PLATFORMS
@@ -182,8 +206,10 @@ def desktop_platforms_for_version(version: str) -> tuple[str, ...]:
 def supplemental_desktop_platforms_for_version(version: str) -> tuple[str, ...]:
     version_core, _ = _semver_parts(version)
     supplemental_first_core, _ = _semver_parts(SUPPLEMENTAL_DESKTOP_FIRST_VERSION)
-    if version_core >= supplemental_first_core:
+    if version_core >= (0, 5, 0):
         return SUPPLEMENTAL_DESKTOP_PLATFORMS
+    if version_core >= supplemental_first_core:
+        return PUBLISHED_SUPPLEMENTAL_DESKTOP_PLATFORMS
     return ()
 
 
@@ -334,10 +360,11 @@ def validate_public_manifest(manifest: dict, version: str) -> dict[str, dict[str
     if manifest.get("binaries") != list(BINARIES):
         raise VerificationError("npm release manifest binaries are not canonical")
     artifacts = manifest.get("artifacts")
-    if not isinstance(artifacts, dict) or set(artifacts) != set(PLATFORMS):
-        raise VerificationError("npm release manifest must contain exactly the six release platforms")
+    platforms = platforms_for_version(version)
+    if not isinstance(artifacts, dict) or set(artifacts) != set(platforms):
+        raise VerificationError(f"npm release manifest must contain exactly the {len(platforms)} release platforms")
     result: dict[str, dict[str, str]] = {}
-    for platform in PLATFORMS:
+    for platform in platforms:
         artifact = artifacts.get(platform)
         if not isinstance(artifact, dict):
             raise VerificationError(f"invalid manifest entry for {platform}")
@@ -355,11 +382,12 @@ def validate_public_installers(manifest: dict, version: str) -> dict[str, dict[s
     installers = manifest.get("installers")
     if "installers" not in manifest:
         return {}
-    if not isinstance(installers, dict) or set(installers) != set(INSTALLER_TARGETS):
-        raise VerificationError("release manifest installers must contain exactly the eight installer targets")
+    targets = installer_targets_for_version(version)
+    if not isinstance(installers, dict) or set(installers) != set(targets):
+        raise VerificationError(f"release manifest installers must contain exactly the {len(targets)} installer targets")
     result: dict[str, dict[str, str]] = {}
     source_by_platform: dict[str, tuple[str, str]] = {}
-    for target, (platform, package_format) in INSTALLER_TARGETS.items():
+    for target, (platform, package_format) in targets.items():
         item = installers[target]
         expected_fields = {
             "platform", "format", "filename", "url", "sha256",
@@ -397,23 +425,25 @@ def validate_public_installers(manifest: dict, version: str) -> dict[str, dict[s
     return result
 
 def parse_sha256sums(text: str, version: str, *, runtime_manifest: bool = False, unified_installers: bool = False, runtime_installers: bool = False) -> dict[str, str]:
-    expected_names = {canonical_archive_name(version, platform) for platform in PLATFORMS}
+    platforms = platforms_for_version(version)
+    targets = installer_targets_for_version(version)
+    expected_names = {canonical_archive_name(version, platform) for platform in platforms}
     expected_names.update(
         canonical_desktop_name(version, platform) for platform in desktop_platforms_for_version(version)
     )
     if runtime_manifest:
         expected_names.add("webcodex-release-manifest.json")
     if unified_installers:
-        expected_names.update(canonical_installer_name(version, target) for target in INSTALLER_TARGETS)
+        expected_names.update(canonical_installer_name(version, target) for target in targets)
         expected_names.add("manifest.json")
-        expected_names.update(canonical_source_manifest_name(version, platform) for platform in PLATFORMS)
+        expected_names.update(canonical_source_manifest_name(version, platform) for platform in platforms)
     if runtime_installers:
         if not unified_installers:
             raise VerificationError("Runtime checksum contract requires Full installers")
         expected_names.update(runtime_contract.installer_filename(version, target) for target in runtime_contract.RUNTIME_TARGETS)
         expected_names.update(runtime_contract.source_filename(version, platform) for platform in ("linux-x64", "linux-arm64"))
         expected_names.add("manifest-v2.json")
-        expected_count = (2 * len(PLATFORMS) + len(INSTALLER_TARGETS)
+        expected_count = (2 * len(platforms) + len(targets)
                           + len(desktop_platforms_for_version(version)) + 1
                           + len(runtime_contract.RUNTIME_TARGETS) + 2 + 1 + 1)
         if len(expected_names) != expected_count:
@@ -565,7 +595,9 @@ def validate_github_assets(release: dict, version: str, *, unified_installers: b
         or release.get("prerelease") is not False
     ):
         raise VerificationError("GitHub Release is missing, draft/prerelease, or attached to the wrong tag")
-    required = {canonical_archive_name(version, platform) for platform in PLATFORMS}
+    platforms = platforms_for_version(version)
+    targets = installer_targets_for_version(version)
+    required = {canonical_archive_name(version, platform) for platform in platforms}
     required.add("SHA256SUMS")
     required.update(
         canonical_desktop_name(version, platform) for platform in desktop_platforms_for_version(version)
@@ -591,8 +623,8 @@ def validate_github_assets(release: dict, version: str, *, unified_installers: b
             raise VerificationError(f"GitHub Release contains duplicate asset: {name}")
         result[name] = asset
     names = set(result)
-    installer_names = {canonical_installer_name(version, target) for target in INSTALLER_TARGETS}
-    source_names = {canonical_source_manifest_name(version, platform) for platform in PLATFORMS}
+    installer_names = {canonical_installer_name(version, target) for target in targets}
+    source_names = {canonical_source_manifest_name(version, platform) for platform in platforms}
     has_installer = bool(names & installer_names)
     if unified_installers is None:
         unified_installers = has_installer
@@ -985,7 +1017,7 @@ def verify_public_release(version: str, timeout: float, *, require_unified_insta
                 raise VerificationError("manifest-v2 SHA-256 mismatch")
             try:
                 canonical = json.loads(raw, object_pairs_hook=_unique_json_object)
-                runtime_entries = runtime_contract.validate(canonical, manifest, version=version, repo=REPO, full_targets=set(INSTALLER_TARGETS))
+                runtime_entries = runtime_contract.validate(canonical, manifest, version=version, repo=REPO, full_targets=set(installer_targets_for_version(version)))
             except (ValueError, UnicodeError) as exc:
                 raise VerificationError("invalid manifest-v2; legacy fallback is forbidden") from exc
             legacy_raw = fetch_bytes(f"https://github.com/{REPO}/releases/download/v{version}/manifest.json", MAX_JSON_BYTES, timeout)
@@ -1072,7 +1104,7 @@ def verify_public_release(version: str, timeout: float, *, require_unified_insta
             )
         else:
             print("server_image=not_recorded_historical_release")
-        for platform in PLATFORMS:
+        for platform in platforms_for_version(version):
             name = canonical_archive_name(version, platform)
             asset = assets[name]
             url = asset["browser_download_url"]
