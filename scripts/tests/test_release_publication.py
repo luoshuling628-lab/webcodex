@@ -16,7 +16,7 @@ from scripts import release_publication as publication
 SOURCE = "a" * 40
 REQUEST = "rb_" + "b" * 24
 RUN_ID = 123456
-VERSION = "0.4.3"
+VERSION = "0.5.0"
 TAG = f"v{VERSION}"
 SOURCE_REF = f"release/v{VERSION}"
 
