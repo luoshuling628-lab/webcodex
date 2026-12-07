@@ -119,9 +119,22 @@ pub(crate) fn validate_full_active_operator_skill_read(
         }
         parts.push(page.text.as_str());
     }
-    let complete = parts.join("\n");
-    if complete.len() > 512 * 1024 || digest(complete.as_bytes()) != *resource {
-        return Err("S03_HOST_OPERATOR_SKILL_FULL_BYTES_SHA_MISMATCH");
+    let mut complete = parts.join("\n");
+    if complete.len() > 512 * 1024 {
+        return Err("S03_HOST_OPERATOR_SKILL_OVERSIZED");
+    }
+    // WebCodex's shared file_read_range strips the final LF from the last
+    // returned line, even though resource_sha256 covers the *raw file bytes*.
+    // Never accept an unverified approximation: allow exactly one terminal LF
+    // only when the SHA-256 of the restored bytes matches the pinned resource.
+    if digest(complete.as_bytes()) != *resource {
+        if complete.len() == 512 * 1024 {
+            return Err("S03_HOST_OPERATOR_SKILL_FULL_BYTES_SHA_MISMATCH");
+        }
+        complete.push('\n');
+        if digest(complete.as_bytes()) != *resource {
+            return Err("S03_HOST_OPERATOR_SKILL_FULL_BYTES_SHA_MISMATCH");
+        }
     }
     Ok(complete)
 }
@@ -563,6 +576,47 @@ mod tests {
             "S03_HOST_SKILL_INCOMPLETE"
         );
     }
+    #[test]
+    fn actual_runner_line_reader_trailing_lf_requires_sha_pinned_restore() {
+        let (mut pages, original_without_final_lf) = skill_pages_fixture();
+        // The real reader returns page.text without the original terminal LF,
+        // while the sha256 field still authenticates the raw file with that LF.
+        let original_raw = format!("{original_without_final_lf}\n");
+        let original_sha = digest(original_raw.as_bytes());
+        for page in &mut pages {
+            page.definition_revision = original_sha.clone();
+            page.resource_sha256 = original_sha.clone();
+        }
+        let exact = validate_full_active_operator_skill_read(
+            &pages,
+            "ruoshui-topic-discovery",
+            &pages[0].package_revision,
+        )
+        .unwrap();
+        assert_eq!(exact, original_raw);
+        assert_eq!(digest(exact.as_bytes()), original_sha);
+    }
+
+    #[test]
+    fn terminal_lf_recovery_does_not_permit_modified_skill_bytes() {
+        let (mut pages, original_without_final_lf) = skill_pages_fixture();
+        let expected_sha = digest(format!("{original_without_final_lf}\n").as_bytes());
+        for page in &mut pages {
+            page.definition_revision = expected_sha.clone();
+            page.resource_sha256 = expected_sha.clone();
+        }
+        pages[1].text.push_str("\nunauthorized addition");
+        assert_eq!(
+            validate_full_active_operator_skill_read(
+                &pages,
+                "ruoshui-topic-discovery",
+                &pages[0].package_revision,
+            )
+            .unwrap_err(),
+            "S03_HOST_OPERATOR_SKILL_FULL_BYTES_SHA_MISMATCH"
+        );
+    }
+
     #[test]
     fn signed_topic_and_opportunity_bind_distinct_canonical_git_blobs() {
         let topic = "b".repeat(40);
