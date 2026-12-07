@@ -729,6 +729,34 @@ async fn observe_effective_provider_tools(
     Ok((provider, tools))
 }
 
+/// Fail closed at the authenticated Server gateway for the one generic Ruoshui
+/// Bitable *write* operation. A Native Plugin v1 tools/call only transports
+/// model-chosen JSON; it does not carry a server-authenticated Identity namespace
+/// or an independently observed later human approval. A random binding and
+/// projectBound authorization are not substitutes for either proof.
+///
+/// This is deliberately a source-only prevention patch: future Host-owned
+/// approval enrollment must replace this denial with validation of a genuine
+/// non-model-origin, single-use receipt before dispatch. Never add an
+/// allow=true option, model-supplied identity, or self-attesting callback.
+fn require_ruoshui_generic_write_host_receipt(
+    provider_id: &str,
+    tool_name: &str,
+) -> Result<(), GatewayError> {
+    if provider_id == "ruoshui-feishu-read"
+        && tool_name == "commit_feishu_bitable_generic_write"
+    {
+        return Err(GatewayError::local(
+            "ruoshui_host_user_approval_not_attested",
+            "Ruoshui generic Bitable commit requires a non-model Host Identity and exact later-user approval receipt; no external write was dispatched",
+        )
+        .recovery(
+            "Use the original scoped manual Owner for its four admitted tables only. Generic write requires separately governed Host-origin admission; do not replay an unverified commit.",
+        ));
+    }
+    Ok(())
+}
+
 async fn call_plugin(
     runtime: &ToolRuntime,
     args: PluginToolCall,
@@ -797,6 +825,15 @@ async fn call_plugin(
     } else {
         None
     };
+
+    // A bound Plugin name proves which tool is being invoked, not which
+    // ChatGPT Identity or real user turn authorized a generic Feishu write.
+    // Keep the existing four-table scoped Owner and every unrelated provider
+    // unchanged; block only this not-yet-admitted generic mutation.
+    require_ruoshui_generic_write_host_receipt(
+        &observed.provider_id,
+        &observed.tool_name,
+    )?;
 
     // Deliberately do not re-list/re-resolve the provider here. The exact
     // provider instance, tool name, and schema from this binding are the only
@@ -1609,6 +1646,46 @@ mod tests {
         assert!(!encoded.contains(opaque));
         assert!(!encoded.contains(secret));
         assert!(!encoded.contains("provider-a-instance"));
+    }
+
+    #[test]
+    fn ruoshui_generic_bitable_commit_without_real_host_receipt_never_dispatches() {
+        let err = require_ruoshui_generic_write_host_receipt(
+            "ruoshui-feishu-read",
+            "commit_feishu_bitable_generic_write",
+        )
+        .expect_err("generic external write lacks real Host-origin proof");
+        assert_eq!(err.code, "ruoshui_host_user_approval_not_attested");
+        assert!(!err.message.contains("preview_id"));
+        assert!(!err.message.contains("approval_code"));
+    }
+
+    #[test]
+    fn ruoshui_generic_host_fence_preserves_scoped_owner_and_read_only_tools() {
+        for tool in [
+            "prepare_feishu_bitable_scoped_record",
+            "commit_feishu_bitable_scoped_record",
+            "reconcile_feishu_bitable_scoped_record",
+            "prepare_feishu_bitable_generic_write",
+            "reconcile_feishu_bitable_generic_write",
+        ] {
+            assert!(
+                require_ruoshui_generic_write_host_receipt("ruoshui-feishu-read", tool).is_ok(),
+                "existing scoped Owner and read-only candidates remain unaffected: {tool}"
+            );
+        }
+        // No other provider is accidentally treated as the Ruoshui OAuth Owner.
+        assert!(require_ruoshui_generic_write_host_receipt(
+            "unrelated-provider",
+            "commit_feishu_bitable_generic_write",
+        )
+        .is_ok());
+        // Matching is exact, not based on caller-supplied substring/proxy names.
+        assert!(require_ruoshui_generic_write_host_receipt(
+            "ruoshui-feishu-bitable-router",
+            "commit_feishu_bitable_generic_write",
+        )
+        .is_ok());
     }
 
     #[test]
