@@ -11,6 +11,7 @@ import { translate, type RuntimeLanguage } from "../../runtime_i18n.js";
 import { clockTime, shortId } from "../model/format.js";
 import type { WindowLinkedSession } from "../model/types.js";
 import { useWindowCollaboration } from "../state/useWindowCollaboration.js";
+import { postWindowCollaboration } from "../api/windowCollaboration.js";
 
 /** One delivery state per message; a pending ACK request qualifies it instead of adding a chip. */
 function deliveryLabel(row: WindowCollaborationMessage, t: (source: string) => string): string | null {
@@ -69,6 +70,11 @@ export function WindowCollaboration({
   const [messageKind, setMessageKind] = useState<WindowCollaborationKind>("guidance");
   const [priority, setPriority] = useState<WindowCollaborationPriority>("normal");
   const [requiresAck, setRequiresAck] = useState(true);
+  const [ruoshuiPreviewId, setRuoshuiPreviewId] = useState("");
+  const [ruoshuiApprovalCode, setRuoshuiApprovalCode] = useState("");
+  const [ruoshuiPlanSha256, setRuoshuiPlanSha256] = useState("");
+  const [ruoshuiApprovalBusy, setRuoshuiApprovalBusy] = useState(false);
+  const [ruoshuiApprovalStatus, setRuoshuiApprovalStatus] = useState<"idle" | "success" | "denied" | "unknown">("idle");
   const followLatest = useRef(true);
   const [hasNewMessages, setHasNewMessages] = useState(false);
   const threadRef = useRef<HTMLDivElement | null>(null);
@@ -95,6 +101,8 @@ export function WindowCollaboration({
   }, [messages]);
   useEffect(() => {
     setMessage(""); followLatest.current = true; setHasNewMessages(false); historyAnchor.current = null;
+    setRuoshuiPreviewId(""); setRuoshuiApprovalCode(""); setRuoshuiPlanSha256("");
+    setRuoshuiApprovalStatus("idle");
   }, [client, windowKey]);
   const sendError = state.sendError === "conflict"
     ? t("Message could not be sent. Send it again.")
@@ -113,6 +121,48 @@ export function WindowCollaboration({
     if (followLatest.current) node.scrollTop = node.scrollHeight;
     else setHasNewMessages(true);
   }, [messages.length, messages.at(-1)?.message_id]);
+
+  // This is an explicit operator-console click, not a model-generated
+  // plugin_tool argument or an automatic confirmation from chat content.
+  const approveRuoshuiExactPlan = async () => {
+    if (!selectedSessionId || ruoshuiApprovalBusy || !state.transcript?.can_send
+        || !/^[0-9a-f]{32}$/.test(ruoshuiPreviewId)
+        || !/^[A-HJ-NP-Z2-9]{8}$/.test(ruoshuiApprovalCode)
+        || !/^[0-9a-f]{64}$/.test(ruoshuiPlanSha256)) return;
+    setRuoshuiApprovalBusy(true);
+    setRuoshuiApprovalStatus("idle");
+    try {
+      const response = await postWindowCollaboration(client, {
+        client_window_key: windowKey,
+        context_session_id: selectedSessionId,
+        // Never persist the approval code in the shared Window transcript.
+        message: "Ruoshui Bitable exact plan approval (details withheld)",
+        kind: "decision",
+        priority: "high",
+        requires_ack: true,
+        delivery_key: crypto.randomUUID(),
+        ruoshui_bitable_approval: {
+          preview_id: ruoshuiPreviewId,
+          approval_code: ruoshuiApprovalCode,
+          preview_sha256: ruoshuiPlanSha256,
+        },
+      });
+      if (response?.status === 401) onUnauthorized();
+      if (response?.ok && typeof response.data?.message_id === "string") {
+        setRuoshuiApprovalStatus("success");
+        setRuoshuiApprovalCode("");
+        // Confirmation is single-use and will be lost on Server restart.
+        state.latest();
+      } else {
+        setRuoshuiApprovalStatus(response?.status && response.status < 500 ? "denied" : "unknown");
+      }
+    } catch {
+      // No blind retry after network uncertainty; request a fresh preview.
+      setRuoshuiApprovalStatus("unknown");
+    } finally {
+      setRuoshuiApprovalBusy(false);
+    }
+  };
 
   const submit = () => {
     const text = message.trim();
@@ -321,6 +371,42 @@ export function WindowCollaboration({
           <p className="window-collaboration-send-status error" role="status">{sendError}</p>
         )}
       </form>
+      {selectedSessionId && state.transcript?.can_send && (
+        <details className="window-collaboration-ruoshui-approval" aria-label="Ruoshui Feishu manual approval">
+          <summary>若水飞书：单次写入确认 / Exact write approval</summary>
+          <p>
+            先核对 ChatGPT 里的 Base、Table、操作、记录数和计划 SHA-256。
+            这里由已登录的 WebCodex 操作员手动确认，不会直接向飞书写入。
+          </p>
+          <fieldset disabled={ruoshuiApprovalBusy}>
+            <label>Preview ID
+              <input aria-label="Ruoshui preview ID" value={ruoshuiPreviewId}
+                autoComplete="off" maxLength={32}
+                onChange={event => setRuoshuiPreviewId(event.currentTarget.value.trim())} />
+            </label>
+            <label>Approval code
+              <input aria-label="Ruoshui approval code" type="password" value={ruoshuiApprovalCode}
+                autoComplete="off" maxLength={8}
+                onChange={event => setRuoshuiApprovalCode(event.currentTarget.value.trim())} />
+            </label>
+            <label>Plan SHA-256
+              <input aria-label="Ruoshui plan SHA-256" value={ruoshuiPlanSha256}
+                autoComplete="off" maxLength={64}
+                onChange={event => setRuoshuiPlanSha256(event.currentTarget.value.trim())} />
+            </label>
+            <button type="button"
+              disabled={!/^[0-9a-f]{32}$/.test(ruoshuiPreviewId)
+                || !/^[A-HJ-NP-Z2-9]{8}$/.test(ruoshuiApprovalCode)
+                || !/^[0-9a-f]{64}$/.test(ruoshuiPlanSha256)}
+              onClick={() => { void approveRuoshuiExactPlan(); }}>
+              {ruoshuiApprovalBusy ? "正在登记…" : "仅批准该精确写入计划"}
+            </button>
+          </fieldset>
+          {ruoshuiApprovalStatus === "success" && <p role="status">Host 已登记一次性批准。仍须由正式 Owner 通过独立回执验证后才能写入。</p>}
+          {ruoshuiApprovalStatus === "denied" && <p role="alert">Host 拒绝批准：检查当前操作员身份、Runner、Session 和计划信息。</p>}
+          {ruoshuiApprovalStatus === "unknown" && <p role="alert">登记结果不确定：不要重复提交旧批准码，请取得新的 Preview。</p>}
+        </details>
+      )}
     </section>
   );
 }
