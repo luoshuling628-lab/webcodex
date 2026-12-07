@@ -743,9 +743,7 @@ fn require_ruoshui_generic_write_host_receipt(
     provider_id: &str,
     tool_name: &str,
 ) -> Result<(), GatewayError> {
-    if provider_id == "ruoshui-feishu-read"
-        && tool_name == "commit_feishu_bitable_generic_write"
-    {
+    if provider_id == "ruoshui-feishu-read" && tool_name == "commit_feishu_bitable_generic_write" {
         return Err(GatewayError::local(
             "ruoshui_host_user_approval_not_attested",
             "Ruoshui generic Bitable commit requires a non-model Host Identity and exact later-user approval receipt; no external write was dispatched",
@@ -830,10 +828,7 @@ async fn call_plugin(
     // ChatGPT Identity or real user turn authorized a generic Feishu write.
     // Keep the existing four-table scoped Owner and every unrelated provider
     // unchanged; block only this not-yet-admitted generic mutation.
-    require_ruoshui_generic_write_host_receipt(
-        &observed.provider_id,
-        &observed.tool_name,
-    )?;
+    require_ruoshui_generic_write_host_receipt(&observed.provider_id, &observed.tool_name)?;
 
     // Deliberately do not re-list/re-resolve the provider here. The exact
     // provider instance, tool name, and schema from this binding are the only
