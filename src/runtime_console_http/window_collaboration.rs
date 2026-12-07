@@ -207,7 +207,23 @@ pub(super) async fn post(req: &mut Request, depot: &mut Depot, res: &mut Respons
                 });
             }
         };
-        Some((project, resolved.config.client_id))
+        let runner_client_id = resolved.config.client_id;
+        if runtime
+            .plugin_gateway
+            .check_ruoshui_operator_approval(
+                &auth,
+                &project,
+                &runner_client_id,
+                input.ruoshui_bitable_approval.as_ref().expect("checked above"),
+            )
+            .is_err()
+        {
+            return render_error(res, RuntimeConsoleError::Request {
+                status: 403,
+                message: "Ruoshui operator or exact plan is not enrolled",
+            });
+        }
+        Some((project, runner_client_id))
     } else {
         None
     };
