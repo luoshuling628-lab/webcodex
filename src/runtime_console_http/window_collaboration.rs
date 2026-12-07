@@ -19,6 +19,10 @@ struct PostInput {
     kind: Option<String>,
     priority: Option<String>,
     requires_ack: Option<bool>,
+    // These fields are accepted ONLY by the authenticated Console endpoint,
+    // never by model-facing plugin_tool arguments. The approval code is not
+    // included in persisted Window messages.
+    ruoshui_bitable_approval: Option<crate::plugin_gateway::RuoshuiBitableApprovalInput>,
 }
 
 pub(super) async fn authorize(
@@ -168,6 +172,29 @@ pub(super) async fn post(req: &mut Request, depot: &mut Depot, res: &mut Respons
             Ok(recipient) => recipient,
             Err(e) => return render_error(res, e),
         };
+    // The only ingress for a Ruoshui generic Bitable user decision is an
+    // authenticated managed OAuth Runtime Console request.  The action is
+    // linked to an existing authorized Workflow Session project/window, not
+    // to a model-provided Identity or an API/Runner credential.
+    let ruoshui_approval_context = if input.ruoshui_bitable_approval.is_some() {
+        let bound_session = input.context_session_id.as_deref();
+        let project = bound_session
+            .and_then(|sid| runtime.sessions.session_project(sid).flatten());
+        if input.kind.as_deref() != Some("decision")
+            || input.requires_ack != Some(true)
+            || input.message != "Ruoshui Bitable exact plan approval (details withheld)"
+            || project.is_none()
+            || auth.managed_oauth_window_identity().is_none()
+        {
+            return render_error(res, RuntimeConsoleError::Request {
+                status: 403,
+                message: "verified Ruoshui operator decision context required",
+            });
+        }
+        project
+    } else {
+        None
+    };
     let result = runtime
         .post_window_operator_message_with_options_for_principal(
             &input.client_window_key,
@@ -183,6 +210,36 @@ pub(super) async fn post(req: &mut Request, depot: &mut Depot, res: &mut Respons
             Some(&auth),
         )
         .await;
+    if result.success {
+        if let (Some(approval), Some(project)) =
+            (&input.ruoshui_bitable_approval, ruoshui_approval_context.as_deref())
+        {
+            // A retried HTTP delivery is NOT a fresh human confirmation.
+            // Fail closed on replay or on a missing/unauthorized operator.
+            if result.output["replayed"] != false {
+                return render_error(res, RuntimeConsoleError::Request {
+                    status: 409,
+                    message: "replayed operator decision cannot authorize a write",
+                });
+            }
+            let Some((_, client_id)) = auth.managed_oauth_window_identity() else {
+                return render_error(res, RuntimeConsoleError::Request {
+                    status: 403,
+                    message: "managed Ruoshui operator credential unavailable",
+                });
+            };
+            if runtime
+                .plugin_gateway
+                .record_ruoshui_operator_approval(&auth, project, client_id, approval)
+                .is_err()
+            {
+                return render_error(res, RuntimeConsoleError::Request {
+                    status: 403,
+                    message: "Ruoshui exact operator approval not admitted",
+                });
+            }
+        }
+    }
     if !result.success {
         res.status_code(if result.output["failure_kind"] == "outcome_unknown" {
             StatusCode::SERVICE_UNAVAILABLE
