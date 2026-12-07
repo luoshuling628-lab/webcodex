@@ -156,7 +156,10 @@ impl PluginGatewayRuntime {
         // The Project resolver supplies the actual Runner client_id. OAuth's
         // allowed_client_id is the authorization client, not the Runner.
         self.record_ruoshui_operator_approval_at(
-            project, expected_client_id, input, ruoshui_now_seconds(),
+            project,
+            expected_client_id,
+            input,
+            ruoshui_now_seconds(),
         )
     }
 
@@ -206,6 +209,7 @@ impl PluginGatewayRuntime {
         client_id: &str,
         preview_id: &str,
         approval_code: &str,
+        plan_sha256: &str,
         now: u64,
     ) -> Result<(), GatewayError> {
         let fail = || {
@@ -224,7 +228,8 @@ impl PluginGatewayRuntime {
         let correct = entry.project == project
             && entry.client_id == client_id
             && now < entry.expires_at
-            && entry.code_hash == ruoshui_code_hash(preview_id, approval_code, &entry.plan_sha256);
+            && entry.plan_sha256 == plan_sha256
+            && entry.code_hash == ruoshui_code_hash(preview_id, approval_code, plan_sha256);
         if !correct {
             return Err(fail());
         }
@@ -942,9 +947,10 @@ fn require_ruoshui_generic_write_host_receipt(
             "No valid bounded commit arguments",
         )
     })?;
-    let (Some(preview_id), Some(approval_code)) = (
+    let (Some(preview_id), Some(approval_code), Some(plan_sha256)) = (
         values.get("preview_id").and_then(Value::as_str),
         values.get("approval_code").and_then(Value::as_str),
+        values.get("preview_sha256").and_then(Value::as_str),
     ) else {
         return Err(GatewayError::local(
             "ruoshui_host_user_approval_not_attested",
@@ -959,6 +965,7 @@ fn require_ruoshui_generic_write_host_receipt(
         &binding.client_id,
         preview_id,
         approval_code,
+        plan_sha256,
         ruoshui_now_seconds(),
     )
 }
@@ -1877,6 +1884,7 @@ mod tests {
                 "ruoshui-runner-a",
                 &approval.preview_id,
                 &approval.approval_code,
+                &approval.preview_sha256,
                 1_001,
             )
             .expect("matching exact one-shot approval");
@@ -1886,6 +1894,7 @@ mod tests {
                 "ruoshui-runner-a",
                 &approval.preview_id,
                 &approval.approval_code,
+                &approval.preview_sha256,
                 1_002,
             )
             .expect_err("no replay allowed");
@@ -1931,10 +1940,52 @@ mod tests {
             ),
         ] {
             let err = runtime
-                .take_ruoshui_operator_approval(project, client, &approval.preview_id, code, when)
+                .take_ruoshui_operator_approval(
+                    project,
+                    client,
+                    &approval.preview_id,
+                    code,
+                    &approval.preview_sha256,
+                    when,
+                )
                 .expect_err("project/client/code/expiry mismatch must block");
             assert_eq!(err.code, "ruoshui_host_user_approval_not_attested");
         }
+    }
+
+    #[test]
+    fn ruoshui_host_approval_rejects_wrong_plan_sha_without_consuming() {
+        let runtime = PluginGatewayRuntime::default();
+        let approval = ruoshui_generic_test_approval();
+        runtime
+            .record_ruoshui_operator_approval_at(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval,
+                1_000,
+            )
+            .unwrap();
+        let err = runtime
+            .take_ruoshui_operator_approval(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval.preview_id,
+                &approval.approval_code,
+                &"c".repeat(64),
+                1_001,
+            )
+            .expect_err("matching preview/code cannot authorize a different plan");
+        assert_eq!(err.code, "ruoshui_host_user_approval_not_attested");
+        runtime
+            .take_ruoshui_operator_approval(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval.preview_id,
+                &approval.approval_code,
+                &approval.preview_sha256,
+                1_002,
+            )
+            .expect("the authorized exact plan still has a one-shot confirmation");
     }
 
     #[test]
@@ -1983,6 +2034,7 @@ mod tests {
                 "runner",
                 &approval.preview_id,
                 &approval.approval_code,
+                &approval.preview_sha256,
                 13,
             )
             .is_err());
