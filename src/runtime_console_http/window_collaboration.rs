@@ -198,13 +198,21 @@ pub(super) async fn post(req: &mut Request, depot: &mut Depot, res: &mut Respons
         // Bind a Server-resolved Project to its exact Runner; never assume
         // the OAuth app client_id is a Runner transport identity.
         let project = project.expect("checked above");
-        let resolved = match runtime.resolve_project_input_for_auth(&project, Some(&auth)).await {
-            Ok(value) if value.resolved_id == project && !value.config.client_id.is_empty() => value,
+        let resolved = match runtime
+            .resolve_project_input_for_auth(&project, Some(&auth))
+            .await
+        {
+            Ok(value) if value.resolved_id == project && !value.config.client_id.is_empty() => {
+                value
+            }
             _ => {
-                return render_error(res, RuntimeConsoleError::Request {
-                    status: 403,
-                    message: "exact operator Project and Runner binding unavailable",
-                });
+                return render_error(
+                    res,
+                    RuntimeConsoleError::Request {
+                        status: 403,
+                        message: "exact operator Project and Runner binding unavailable",
+                    },
+                );
             }
         };
         let runner_client_id = resolved.config.client_id;
@@ -214,14 +222,20 @@ pub(super) async fn post(req: &mut Request, depot: &mut Depot, res: &mut Respons
                 &auth,
                 &project,
                 &runner_client_id,
-                input.ruoshui_bitable_approval.as_ref().expect("checked above"),
+                input
+                    .ruoshui_bitable_approval
+                    .as_ref()
+                    .expect("checked above"),
             )
             .is_err()
         {
-            return render_error(res, RuntimeConsoleError::Request {
-                status: 403,
-                message: "Ruoshui operator or exact plan is not enrolled",
-            });
+            return render_error(
+                res,
+                RuntimeConsoleError::Request {
+                    status: 403,
+                    message: "Ruoshui operator or exact plan is not enrolled",
+                },
+            );
         }
         Some((project, runner_client_id))
     } else {
