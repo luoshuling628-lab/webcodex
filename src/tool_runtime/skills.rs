@@ -1118,6 +1118,160 @@ impl ToolRuntime {
         result
     }
 
+    /// Server-internal S03 owner prerequisite: exact Operator-managed Skill
+    /// bytes under a stable *active* package revision. Not a model-facing tool.
+    /// This does NOT register a Host S03 stage or authorize signature issuance.
+    #[allow(dead_code)]
+    pub(crate) async fn host_s03_load_full_active_operator_skill(
+        &self,
+        project: &ResolvedProject,
+        skill_name: &str,
+        operator_skill_key: &str,
+        auth: Option<&AuthContext>,
+    ) -> Result<(String, String, String), String> {
+        if !matches!(
+            skill_name,
+            "ruoshui-topic-discovery" | "ruoshui-content-opportunity-selection"
+        ) || operator_skill_key.is_empty()
+            || operator_skill_key.len() > 128
+        {
+            return Err("S03_HOST_SKILL_NOT_ALLOWLISTED".into());
+        }
+        // Discover through the existing Runner + Project authority path. The
+        // configured/project roots are never accepted as operator-managed.
+        let loaded = self.skill_load(project, skill_name.to_string(), auth).await;
+        if !loaded.success {
+            return Err("S03_HOST_SKILL_DISCOVERY_UNAVAILABLE".into());
+        }
+        let descriptor = &loaded.output["descriptor"];
+        if descriptor["name"].as_str() != Some(skill_name)
+            || descriptor["source_scope"].as_str() != Some("runner")
+            || descriptor["trust"].as_str() != Some("operator_installed_guidance")
+        {
+            return Err("S03_HOST_SKILL_SOURCE_UNTRUSTED".into());
+        }
+        let skill_id = descriptor["skill_id"]
+            .as_str()
+            .ok_or("S03_HOST_SKILL_ID_MISSING")?
+            .to_string();
+        let package = descriptor["package_revision"]
+            .as_str()
+            .ok_or("S03_HOST_SKILL_PACKAGE_MISSING")?
+            .to_string();
+        let definition = descriptor["definition_revision"]
+            .as_str()
+            .ok_or("S03_HOST_SKILL_SHA_MISSING")?
+            .to_string();
+
+        // A descriptive Skill catalog alone cannot attest activation. Cross
+        // check the owning Runner's independent operator-store state.
+        let before = self
+            .skill_versions(
+                project,
+                operator_skill_key.to_string(),
+                Some(0),
+                Some(1),
+                auth,
+            )
+            .await;
+        if !before.success
+            || before.output["active_package_revision"].as_str() != Some(package.as_str())
+            || before.output["skill_id"].as_str() != Some(skill_id.as_str())
+        {
+            return Err("S03_HOST_SKILL_ACTIVE_PACKAGE_NOT_CONFIRMED".into());
+        }
+        let state_before = before.output["state_revision"]
+            .as_str()
+            .ok_or("S03_HOST_SKILL_STATE_REVISION_MISSING")?
+            .to_string();
+        let mut pages = Vec::new();
+        let mut start = 1usize;
+        for _ in 0..64 {
+            let read = self
+                .skill_read_file(
+                    project,
+                    skill_id.clone(),
+                    Some("SKILL.md".to_string()),
+                    Some(start),
+                    Some(MAX_SKILL_READ_LINES),
+                    Some(definition.clone()),
+                    Some(package.clone()),
+                    Some(definition.clone()),
+                    auth,
+                )
+                .await;
+            if !read.success {
+                return Err("S03_HOST_SKILL_PAGE_READ_FAILED".into());
+            }
+            let body = &read.output;
+            let line = |field: &str| -> Result<usize, String> {
+                body[field]
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| format!("S03_HOST_SKILL_PAGE_{field}_INVALID"))
+            };
+            let has_more = body["has_more"]
+                .as_bool()
+                .ok_or("S03_HOST_SKILL_PAGE_CONTINUATION_INVALID")?;
+            let next = if has_more {
+                Some(line("next_start_line")?)
+            } else {
+                if !body["next_start_line"].is_null() {
+                    return Err("S03_HOST_SKILL_PAGE_CONTINUATION_INVALID".into());
+                }
+                None
+            };
+            let page = super::s03_host_boundary::HostOperatorSkillReadPage {
+                skill_name: body["name"].as_str().unwrap_or_default().to_string(),
+                source_scope: body["source_scope"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                trust: body["trust"].as_str().unwrap_or_default().to_string(),
+                package_revision: body["package_revision"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                definition_revision: body["definition_revision"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                resource_sha256: body["sha256"].as_str().unwrap_or_default().to_string(),
+                start_line: line("start_line")?,
+                end_line: line("end_line")?,
+                has_more,
+                next_start_line: next,
+                text: body["text"].as_str().unwrap_or_default().to_string(),
+            };
+            start = next.unwrap_or(start);
+            pages.push(page);
+            if !has_more {
+                break;
+            }
+        }
+        let full = super::s03_host_boundary::validate_full_active_operator_skill_read(
+            &pages, skill_name, &package,
+        )
+        .map_err(|error| error.to_string())?;
+        let after = self
+            .skill_versions(
+                project,
+                operator_skill_key.to_string(),
+                Some(0),
+                Some(1),
+                auth,
+            )
+            .await;
+        if !after.success
+            || after.output["state_revision"].as_str() != Some(state_before.as_str())
+            || after.output["active_package_revision"].as_str() != Some(package.as_str())
+            || after.output["skill_id"].as_str() != Some(skill_id.as_str())
+        {
+            return Err("S03_HOST_OPERATOR_SKILL_ACTIVATION_CHANGED_DURING_READ".into());
+        }
+        Ok((full, package, definition))
+    }
+
     pub(crate) async fn skill_load(
         &self,
         project: &ResolvedProject,

@@ -47,6 +47,9 @@ pub(crate) mod host_proof;
 mod runner_authorization;
 mod runner_config;
 mod runner_instructions;
+// Candidate Host-only S03 stage correlation, not a model-facing issuer.
+#[allow(dead_code)]
+mod s03_host_boundary;
 mod task_outputs;
 mod trace_diagnostics;
 #[cfg(test)]

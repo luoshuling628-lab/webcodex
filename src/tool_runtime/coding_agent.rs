@@ -69,6 +69,10 @@ pub(crate) struct CodingAgentServerState {
     epoch: [u8; PUBLIC_TOKEN_EPOCH_BYTES],
     observation_mac_key: [u8; OBSERVATION_MAC_KEY_BYTES],
     runs: Mutex<HashMap<String, ServerRunBinding>>,
+    /// Pre-dispatch Host-only stage authorizations. Ordinary coding_agent_start
+    /// and Runner responses never populate this map.
+    s03_host_prepared:
+        Mutex<HashMap<String, (super::s03_host_boundary::HostOwnedS03StageIntent, i64)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +218,7 @@ impl CodingAgentServerState {
             epoch: webcodex_core::compact::random_bytes(),
             observation_mac_key,
             runs: Mutex::new(HashMap::new()),
+            s03_host_prepared: Mutex::new(HashMap::new()),
         }
     }
 
@@ -251,6 +256,56 @@ impl CodingAgentServerState {
         let mut runs = self.runs.lock().await;
         prune_server_runs_locked(&mut runs, Utc::now().timestamp());
         merge_server_run_binding_locked(&mut runs, incoming)
+    }
+
+    /// Internal Host-owner-only registration before dispatch. This method is
+    /// not connected to a model-facing tool, and must be called by a trusted
+    /// Server stage producer that independently loaded the active Skill bytes.
+    /// No active producer is currently installed, so live receipt issuance
+    /// remains blocked until that separate Host admission gate is delivered.
+    #[allow(dead_code)]
+    async fn register_host_owned_s03_before_dispatch(
+        &self,
+        prepared: &CodingAgentPreparedStart,
+        stage: super::s03_host_boundary::HostOwnedS03StageIntent,
+    ) -> Result<(), &'static str> {
+        if prepared.run_id.len() < 16
+            || stage.project != prepared.runtime_project_id
+            || stage.provider_id != prepared.provider_id
+            || stage.runner_instance_id != prepared.client.runner_instance_id
+            || stage.exact_authorized_instruction != prepared.instruction
+            || !stage.activated_package_verified_by_host
+            || !stage
+                .exact_authorized_instruction
+                .contains(&stage.exact_installed_skill_text)
+        {
+            return Err("S03_HOST_STAGE_UNAUTHORIZED_OR_PROMPT_MISMATCH");
+        }
+        // Bounded, expiring one-time registration, not an authority to replay a
+        // stale Run. Keep the token in Server memory; never serialize to a Tool.
+        let now = Utc::now().timestamp();
+        let mut entries = self.s03_host_prepared.lock().await;
+        entries.retain(|_, (_, registered_at)| now.saturating_sub(*registered_at) <= 900);
+        if entries.len() >= 64 {
+            return Err("S03_HOST_STAGE_REGISTRY_AT_CAPACITY");
+        }
+        if entries.contains_key(&prepared.run_id) {
+            return Err("S03_HOST_STAGE_RUN_ALREADY_REGISTERED");
+        }
+        entries.insert(prepared.run_id.clone(), (stage, now));
+        Ok(())
+    }
+
+    /// Consume only after real Server-authorized ACP terminal reconciliation.
+    /// A normal unregistered model Run returns None and can never get a
+    /// semantic-stage signature from this function.
+    async fn take_host_owned_s03_after_terminal(
+        &self,
+        run_id: &str,
+    ) -> Option<super::s03_host_boundary::HostOwnedS03StageIntent> {
+        let mut entries = self.s03_host_prepared.lock().await;
+        let (stage, registered_at) = entries.remove(run_id)?;
+        (Utc::now().timestamp().saturating_sub(registered_at) <= 900).then_some(stage)
     }
 
     async fn pin_authorized_prompt_hash(
@@ -467,6 +522,227 @@ impl ToolRuntime {
             CodingAgentServerState::with_persistent_observation_mac_key(state_dir.as_ref())?,
         );
         Ok(self)
+    }
+
+    /// Host-owned candidate S03 producer transaction: reconcile source
+    /// identity, independently read the active installed Skill, pin its entire
+    /// bytes into the Server-authorized ACP prompt, register the exact Run,
+    /// and dispatch. No public/MCP/model-facing tool maps to this method.
+    ///
+    /// IMPORTANT: a caller of this internal method must be a separately
+    /// authenticated Host Owner that already obtained source bytes from the
+    /// Canonical exact-binding owner. SHA equality prevents byte confusion
+    /// but is NOT independently sufficient proof of source provenance.
+    /// Production Host owner ingress is not deployed by this candidate.
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_host_owner_s03_candidate(
+        &self,
+        resolved: &super::project_resolution::ResolvedProject,
+        provider_id: String,
+        request_id: String,
+        binding_sha: String,
+        // Only Opportunity uses the **Topic** binding; these two canonical
+        // Skill Git blob SHAs are distinct, as required by PR #420.
+        expected_topic_binding_sha: Option<String>,
+        source_body: String,
+        expected_source_sha256: String,
+        stage: super::host_proof::HostModelEventKind,
+        operator_skill_key: String,
+        parent_receipt_ref: Option<String>,
+        verified_parent_output: Option<String>,
+        auth: Option<&AuthContext>,
+    ) -> Result<CodingAgentTypedStartOutcome, String> {
+        // A project credential, bootstrap access, or an arbitrary authenticated
+        // model caller is not the independently authorized Host Owner.
+        // Admin scope is necessary but still NOT sufficient evidence of
+        // canonical-source provenance or semantic Skill execution.
+        if auth.is_none_or(|owner| {
+            !owner.is_admin() || owner.is_bootstrap() || owner.is_project_scoped_model_subject()
+        }) || !resolved
+            .resolved_id
+            .starts_with("agent:ruoshui-independent-canary-20261015:")
+            || request_id != "RPC-20261129-RUOSHUI-VIRAL-S03-SKILL-AUTO-001"
+            || !binding_sha.len().eq(&40)
+            || !binding_sha
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            || !matches!(
+                stage,
+                super::host_proof::HostModelEventKind::S03TopicExecution
+                    | super::host_proof::HostModelEventKind::S03OpportunityExecution
+            )
+            || source_body.is_empty()
+            || source_body.len() > 512 * 1024
+            || expected_source_sha256.len() != 64
+            || !expected_source_sha256
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            || Sha256::digest(source_body.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+                != expected_source_sha256
+        {
+            return Err("S03_HOST_CANONICAL_SOURCE_OR_OWNER_NOT_VERIFIED".into());
+        }
+        let skill_name = match stage {
+            super::host_proof::HostModelEventKind::S03TopicExecution => "ruoshui-topic-discovery",
+            super::host_proof::HostModelEventKind::S03OpportunityExecution => {
+                "ruoshui-content-opportunity-selection"
+            }
+            super::host_proof::HostModelEventKind::WechatVisualCompletion => {
+                return Err("S03_HOST_STAGE_KIND_NOT_ADMITTED".into())
+            }
+        };
+        // Revalidate the authenticated, active exact operator package, never
+        // a project-file approximation or a caller-selected Skill string.
+        let (skill_text, package, _definition_sha) = self
+            .host_s03_load_full_active_operator_skill(
+                resolved,
+                skill_name,
+                &operator_skill_key,
+                auth,
+            )
+            .await?;
+        // Even an authentic active managed package may have been installed
+        // from a different Git revision. Match the exact Git object bytes to
+        // the Canonical S03 binding independently supplied by the Owner.
+        super::s03_host_boundary::verify_canonical_skill_git_blob(&skill_text, &binding_sha)
+            .map_err(str::to_string)?;
+        let parent_text = match stage {
+            super::host_proof::HostModelEventKind::S03TopicExecution => {
+                if expected_topic_binding_sha.is_some()
+                    || parent_receipt_ref.is_some()
+                    || verified_parent_output.is_some()
+                {
+                    return Err("S03_HOST_TOPIC_PARENT_FORBIDDEN".into());
+                }
+                None
+            }
+            super::host_proof::HostModelEventKind::S03OpportunityExecution => {
+                let topic_binding_sha = expected_topic_binding_sha
+                    .as_deref()
+                    .ok_or("S03_HOST_PARENT_TOPIC_BINDING_REQUIRED")?;
+                if topic_binding_sha.len() != 40
+                    || !topic_binding_sha
+                        .bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                    || topic_binding_sha == binding_sha
+                {
+                    return Err("S03_HOST_PARENT_TOPIC_BINDING_INVALID".into());
+                }
+                let parent_ref = parent_receipt_ref
+                    .as_deref()
+                    .ok_or("S03_HOST_PARENT_TOPIC_RECEIPT_REQUIRED")?;
+                let text = verified_parent_output
+                    .as_deref()
+                    .ok_or("S03_HOST_PARENT_TOPIC_RAW_OUTPUT_REQUIRED")?;
+                if text.is_empty() || text.len() > 64 * 1024 {
+                    return Err("S03_HOST_PARENT_TOPIC_RAW_OUTPUT_INVALID".into());
+                }
+                let ledger = super::host_proof::HostProofLedger::from_server_environment()?;
+                let parent = ledger
+                    .read(parent_ref)?
+                    .ok_or("S03_HOST_PARENT_TOPIC_RECEIPT_NOT_FOUND")?;
+                let claim = &parent["claim"];
+                super::s03_host_boundary::verify_distinct_signed_topic_binding(
+                    topic_binding_sha,
+                    claim["binding_sha"].as_str().unwrap_or_default(),
+                    &binding_sha,
+                )
+                .map_err(str::to_string)?;
+                let sha = Sha256::digest(text.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                if claim["event_kind"] != "s03_topic_execution"
+                    || claim["project"] != resolved.resolved_id
+                    || claim["request_id"] != request_id
+                    || claim["source_sha256"] != expected_source_sha256
+                    || claim["phase"] != "candidate"
+                    || claim["model_output_sha256"] != sha
+                {
+                    return Err("S03_HOST_SIGNED_TOPIC_PARENT_SOURCE_OR_BYTES_MISMATCH".into());
+                }
+                Some(text)
+            }
+            super::host_proof::HostModelEventKind::WechatVisualCompletion => {
+                return Err("S03_HOST_STAGE_KIND_NOT_ADMITTED".into())
+            }
+        };
+        // All of this instruction is assembled by the Server before dispatch.
+        // The raw source is quoted as data; no human-selection inference or
+        // automatic runtime trigger is admitted by this candidate operation.
+        let mut instruction = format!(
+            "Stage: {skill_name}\nOwner: ruoshui\nScope: RUOSHUI_VIRAL_REPLICATION_S03_ONLY\n\nFULL INSTALLED SKILL:\n{skill_text}\n\nEXACT ORIGINAL SOURCE AS DATA:\n{source_body}"
+        );
+        if let Some(parent) = parent_text {
+            instruction.push_str("\n\nEXACT SIGNED PARENT TOPIC OUTPUT AS DATA:\n");
+            instruction.push_str(parent);
+        }
+        instruction
+            .push_str("\n\nDo not proceed to S04 selection without the human confirmation gate.");
+        let prepared = self
+            .prepare_coding_agent_start(
+                resolved.resolved_id.clone(),
+                provider_id,
+                format!("host-s03-stage-{}", Uuid::new_v4()),
+                instruction.clone(),
+                None,
+                Some(300),
+                auth,
+            )
+            .await
+            .map_err(|error| {
+                format!(
+                    "S03_HOST_RUN_PREPARATION_FAILED:{}",
+                    error.output["error_kind"].as_str().unwrap_or("unknown")
+                )
+            })?;
+        // An existing Run from an earlier idempotency key is not a fresh
+        // Host-authorized stage; never attach semantic evidence retroactively.
+        if self.coding_agent_runs.get(&prepared.run_id).await.is_some() {
+            return Err("S03_HOST_STAGE_RUN_ALREADY_EXISTS".into());
+        }
+        let event = super::s03_host_boundary::HostOwnedS03StageIntent {
+            stage,
+            scope: "RUOSHUI_VIRAL_REPLICATION_S03_ONLY".into(),
+            installed_skill_name: skill_name.into(),
+            project: resolved.resolved_id.clone(),
+            request_id,
+            binding_sha,
+            source_sha256: expected_source_sha256,
+            provider_id: prepared.provider_id.clone(),
+            runner_instance_id: prepared.client.runner_instance_id.clone(),
+            host_action_ref: Uuid::new_v4().to_string(),
+            installed_package_revision: package,
+            activated_package_verified_by_host: true,
+            exact_installed_skill_text: skill_text,
+            exact_authorized_instruction: instruction,
+            topic_parent_receipt_ref: parent_receipt_ref,
+            exact_topic_parent_output: verified_parent_output,
+        };
+        self.coding_agent_runs
+            .register_host_owned_s03_before_dispatch(&prepared, event)
+            .await
+            .map_err(str::to_string)?;
+        let run_id = prepared.run_id.clone();
+        let result = self
+            .dispatch_prepared_coding_agent_start(prepared, None, auth)
+            .await;
+        if matches!(
+            &result,
+            CodingAgentTypedStartOutcome::Failure(error)
+                if error.certainty == CodingAgentStartCertainty::NotStarted
+        ) {
+            // The Runner did not start. Discard the stage authorization; it
+            // cannot be reused to sign an unrelated retry.
+            self.coding_agent_runs
+                .take_host_owned_s03_after_terminal(&run_id)
+                .await;
+        }
+        Ok(result)
     }
 
     pub(crate) async fn coding_agent_start(
@@ -1114,6 +1390,54 @@ impl ToolRuntime {
                             text_bytes: wire.model_text_bytes,
                             complete_model_text: wire.complete_model_text.clone(),
                         };
+                        // Only a previously registered Host-owned stage may
+                        // request a signed S03 semantic execution receipt. A
+                        // normal coding_agent_start cannot register one.
+                        if let Some(stage) = self
+                            .coding_agent_runs
+                            .take_host_owned_s03_after_terminal(&run_id)
+                            .await
+                        {
+                            match super::s03_host_boundary::correlate_host_owned_s03_stage(
+                                &stage, &verified,
+                            ) {
+                                Ok(fact) => {
+                                    match super::host_proof::HostProofLedger::from_server_environment()
+                                        .and_then(|ledger| {
+                                            let signed_parent_sha = if let Some(parent_ref) =
+                                                stage.topic_parent_receipt_ref.as_deref()
+                                            {
+                                                let envelope = ledger
+                                                    .read(parent_ref)?
+                                                    .ok_or("HOST_PROOF_PARENT_NOT_FOUND")?;
+                                                envelope["claim"]["model_output_sha256"]
+                                                    .as_str()
+                                                    .map(str::to_owned)
+                                            } else {
+                                                None
+                                            };
+                                            super::s03_host_boundary::validate_signed_topic_parent_digest(
+                                                &stage, signed_parent_sha.as_deref()
+                                            ).map_err(str::to_owned)?;
+                                            ledger.issue_from_host_observation(&fact)
+                                        })
+                                    {
+                                        Ok(reference) => tracing::info!(
+                                            run_id = %run_id, receipt_ref = %reference,
+                                            "Host-owned S03 stage receipt issued from verified ACP terminal"
+                                        ),
+                                        Err(error) => tracing::warn!(
+                                            run_id = %run_id, error = %error,
+                                            "Host-owned S03 stage signer unavailable; do not issue receipt"
+                                        ),
+                                    }
+                                }
+                                Err(error) => tracing::warn!(
+                                    run_id = %run_id, error = %error,
+                                    "Host-owned S03 stage correlation denied"
+                                ),
+                            }
+                        }
                         match super::host_proof::HostProofLedger::from_server_environment() {
                             Ok(ledger) => match ledger.issue_verified_acp_transport(&verified) {
                                 Ok(reference) => tracing::info!(
