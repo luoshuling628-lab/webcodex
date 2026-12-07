@@ -18,9 +18,10 @@ use crate::tool_runtime::specialized::{
 use crate::tool_runtime::{PluginToolCall, ToolResult, ToolRuntime};
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use webcodex_tool_contracts::PluginToolAction;
 
 pub(crate) const PLUGIN_TOOL_NAME: &str = "plugin_tool";
@@ -51,7 +52,156 @@ struct BindingStore {
 #[derive(Default)]
 pub(crate) struct PluginGatewayRuntime {
     bindings: Mutex<BindingStore>,
+    // Server-only and volatile: a restart drops approvals rather than replaying
+    // stale user decisions. The existing Owner persists effect/UNKNOWN receipts.
+    ruoshui_operator_approvals: Mutex<HashMap<String, RuoshuiOperatorApproval>>,
 }
+
+const RUOSHUI_APPROVAL_TTL_SECONDS: u64 = 900;
+const RUOSHUI_APPROVAL_MAX_PENDING: usize = 128;
+const RUOSHUI_APPROVER_ENV: &str = "WEBCODEX_RUOSHUI_OPERATOR_USER_ID";
+
+#[derive(Debug, Clone)]
+struct RuoshuiOperatorApproval {
+    project: String,
+    client_id: String,
+    plan_sha256: String,
+    code_hash: [u8; 32],
+    expires_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RuoshuiBitableApprovalInput {
+    pub(crate) preview_id: String,
+    pub(crate) approval_code: String,
+    pub(crate) preview_sha256: String,
+}
+
+fn ruoshui_confirmation_shape(value: &RuoshuiBitableApprovalInput) -> bool {
+    value.preview_id.len() == 32
+        && value.preview_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && value.preview_sha256.len() == 64
+        && value.preview_sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && value.approval_code.len() == 8
+        && value.approval_code.bytes().all(|b| {
+            matches!(b, b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'2'..=b'9')
+        })
+}
+
+fn ruoshui_code_hash(preview_id: &str, approval_code: &str, preview_sha256: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"ruoshui.generic-bitable.host-operator-confirm.v1\0");
+    for part in [preview_id, approval_code, preview_sha256] {
+        digest.update((part.len() as u32).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    digest.finalize().into()
+}
+
+fn ruoshui_now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl PluginGatewayRuntime {
+    /// Record only an already-authenticated, explicit Runtime Console operator
+    /// gesture. The caller passes identity resolved from managed OAuth on the
+    /// Server; ordinary model-facing plugin_tool has no issuance path.
+    pub(crate) fn record_ruoshui_operator_approval(
+        &self,
+        auth: &AuthContext,
+        project: &str,
+        expected_client_id: &str,
+        input: &RuoshuiBitableApprovalInput,
+    ) -> Result<(), &'static str> {
+        let (user_id, client_id) = auth
+            .managed_oauth_window_identity()
+            .ok_or("ruoshui_managed_operator_oauth_required")?;
+        let configured_user = std::env::var(RUOSHUI_APPROVER_ENV)
+            .map_err(|_| "ruoshui_operator_identity_not_enrolled")?;
+        if configured_user.is_empty() || user_id != configured_user {
+            return Err("ruoshui_operator_identity_not_enrolled");
+        }
+        if !auth.has_scope(SCOPE_PLUGIN_INVOKE)
+            || client_id != expected_client_id
+            || project.trim().is_empty()
+            || !ruoshui_confirmation_shape(input)
+        {
+            return Err("ruoshui_exact_operator_approval_invalid");
+        }
+        self.record_ruoshui_operator_approval_at(project, client_id, input, ruoshui_now_seconds())
+    }
+
+    fn record_ruoshui_operator_approval_at(
+        &self,
+        project: &str,
+        client_id: &str,
+        input: &RuoshuiBitableApprovalInput,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        if project.is_empty() || client_id.is_empty() || !ruoshui_confirmation_shape(input) {
+            return Err("ruoshui_exact_operator_approval_invalid");
+        }
+        let mut approvals = self
+            .ruoshui_operator_approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        approvals.retain(|_, item| item.expires_at > now);
+        if approvals.contains_key(&input.preview_id) || approvals.len() >= RUOSHUI_APPROVAL_MAX_PENDING {
+            return Err("ruoshui_approval_duplicate_or_capacity_reached");
+        }
+        approvals.insert(
+            input.preview_id.clone(),
+            RuoshuiOperatorApproval {
+                project: project.to_owned(),
+                client_id: client_id.to_owned(),
+                plan_sha256: input.preview_sha256.clone(),
+                code_hash: ruoshui_code_hash(
+                    &input.preview_id, &input.approval_code, &input.preview_sha256,
+                ),
+                expires_at: now.saturating_add(RUOSHUI_APPROVAL_TTL_SECONDS),
+            },
+        );
+        Ok(())
+    }
+
+    /// Reserve before dispatch, fail closed after restart and on replay.
+    /// This only proves a *WebCodex* managed OAuth operator confirmation,
+    /// not a native ChatGPT user message or full Python Owner provenance.
+    fn take_ruoshui_operator_approval(
+        &self,
+        project: &str,
+        client_id: &str,
+        preview_id: &str,
+        approval_code: &str,
+        now: u64,
+    ) -> Result<(), GatewayError> {
+        let fail = || GatewayError::local(
+            "ruoshui_host_user_approval_not_attested",
+            "Generic Bitable commit requires a recent Server-recorded exact Ruoshui operator decision; no effect dispatched",
+        );
+        let mut approvals = self
+            .ruoshui_operator_approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = approvals.get(preview_id) else {
+            return Err(fail());
+        };
+        let correct = entry.project == project
+            && entry.client_id == client_id
+            && now < entry.expires_at
+            && entry.code_hash == ruoshui_code_hash(preview_id, approval_code, &entry.plan_sha256);
+        if !correct {
+            return Err(fail());
+        }
+        // A crash or a downstream UNKNOWN cannot justify a second dispatch.
+        approvals.remove(preview_id);
+        Ok(())
+    }
+}
+
 
 impl PluginGatewayRuntime {
     fn remember(&self, value: PluginBinding) -> String {
@@ -740,19 +890,42 @@ async fn observe_effective_provider_tools(
 /// non-model-origin, single-use receipt before dispatch. Never add an
 /// allow=true option, model-supplied identity, or self-attesting callback.
 fn require_ruoshui_generic_write_host_receipt(
-    provider_id: &str,
-    tool_name: &str,
+    runtime: &PluginGatewayRuntime,
+    binding: &PluginBinding,
+    arguments: &Value,
 ) -> Result<(), GatewayError> {
-    if provider_id == "ruoshui-feishu-read" && tool_name == "commit_feishu_bitable_generic_write" {
+    if binding.provider_id != "ruoshui-feishu-read"
+        || binding.tool_name != "commit_feishu_bitable_generic_write"
+    {
+        return Ok(());
+    }
+    let project = binding.project.as_ref().ok_or_else(|| GatewayError::local(
+        "ruoshui_host_project_binding_required",
+        "A real exact projectBound Plugin binding is required before generic Bitable commit",
+    ))?;
+    let values = arguments.as_object().ok_or_else(|| GatewayError::local(
+        "ruoshui_host_user_approval_not_attested",
+        "No valid bounded commit arguments",
+    ))?;
+    let (Some(preview_id), Some(approval_code)) = (
+        values.get("preview_id").and_then(Value::as_str),
+        values.get("approval_code").and_then(Value::as_str),
+    ) else {
         return Err(GatewayError::local(
             "ruoshui_host_user_approval_not_attested",
-            "Ruoshui generic Bitable commit requires a non-model Host Identity and exact later-user approval receipt; no external write was dispatched",
-        )
-        .recovery(
-            "Use the original scoped manual Owner for its four admitted tables only. Generic write requires separately governed Host-origin admission; do not replay an unverified commit.",
+            "Generic Bitable commit requires exact preview and separately confirmed code",
         ));
-    }
-    Ok(())
+    };
+    // The registry is entirely Server-owned, populated only by the managed
+    // OAuth operator Runtime Console path. Client arguments alone never create
+    // approval; the same callback is not exposed as a Plugin Tool.
+    runtime.take_ruoshui_operator_approval(
+        &project.canonical_id,
+        &binding.client_id,
+        preview_id,
+        approval_code,
+        ruoshui_now_seconds(),
+    )
 }
 
 async fn call_plugin(
@@ -828,7 +1001,7 @@ async fn call_plugin(
     // ChatGPT Identity or real user turn authorized a generic Feishu write.
     // Keep the existing four-table scoped Owner and every unrelated provider
     // unchanged; block only this not-yet-admitted generic mutation.
-    require_ruoshui_generic_write_host_receipt(&observed.provider_id, &observed.tool_name)?;
+    require_ruoshui_generic_write_host_receipt(&runtime.plugin_gateway, &observed, &arguments)?;
 
     // Deliberately do not re-list/re-resolve the provider here. The exact
     // provider instance, tool name, and schema from this binding are the only
