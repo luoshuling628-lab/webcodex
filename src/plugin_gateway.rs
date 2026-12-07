@@ -125,7 +125,7 @@ impl PluginGatewayRuntime {
         expected_client_id: &str,
         input: &RuoshuiBitableApprovalInput,
     ) -> Result<(), &'static str> {
-        let (user_id, client_id) = auth
+        let (user_id, _oauth_client_id) = auth
             .managed_oauth_window_identity()
             .ok_or("ruoshui_managed_operator_oauth_required")?;
         let configured_user = std::env::var(RUOSHUI_APPROVER_ENV)
@@ -146,13 +146,18 @@ impl PluginGatewayRuntime {
             return Err("ruoshui_project_not_enrolled");
         }
         if !auth.has_scope(SCOPE_PLUGIN_INVOKE)
-            || client_id != expected_client_id
+            || !auth.has_scope(crate::auth::SCOPE_PROJECT_WRITE)
+            || expected_client_id.trim().is_empty()
             || project.trim().is_empty()
             || !ruoshui_confirmation_shape(input)
         {
             return Err("ruoshui_exact_operator_approval_invalid");
         }
-        self.record_ruoshui_operator_approval_at(project, client_id, input, ruoshui_now_seconds())
+        // The Project resolver supplies the actual Runner client_id. OAuth's
+        // allowed_client_id is the authorization client, not the Runner.
+        self.record_ruoshui_operator_approval_at(
+            project, expected_client_id, input, ruoshui_now_seconds(),
+        )
     }
 
     fn record_ruoshui_operator_approval_at(
