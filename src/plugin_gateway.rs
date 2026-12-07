@@ -20,7 +20,7 @@ use base64::{
     engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use ring::signature::Ed25519KeyPair;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
