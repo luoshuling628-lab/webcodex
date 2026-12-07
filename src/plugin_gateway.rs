@@ -81,13 +81,20 @@ pub(crate) struct RuoshuiBitableApprovalInput {
 
 fn ruoshui_confirmation_shape(value: &RuoshuiBitableApprovalInput) -> bool {
     value.preview_id.len() == 32
-        && value.preview_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && value
+            .preview_id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         && value.preview_sha256.len() == 64
-        && value.preview_sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && value
+            .preview_sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         && value.approval_code.len() == 8
-        && value.approval_code.bytes().all(|b| {
-            matches!(b, b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'2'..=b'9')
-        })
+        && value
+            .approval_code
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'2'..=b'9'))
 }
 
 fn ruoshui_code_hash(preview_id: &str, approval_code: &str, preview_sha256: &str) -> [u8; 32] {
@@ -128,8 +135,8 @@ impl PluginGatewayRuntime {
         }
         // A shared account may host other Identities. Even an authenticated
         // Ruoshui operator cannot endorse an arbitrary other Project.
-        let allowed_projects = std::env::var(RUOSHUI_PROJECTS_ENV)
-            .map_err(|_| "ruoshui_project_not_enrolled")?;
+        let allowed_projects =
+            std::env::var(RUOSHUI_PROJECTS_ENV).map_err(|_| "ruoshui_project_not_enrolled")?;
         if !allowed_projects
             .split(',')
             .map(str::trim)
@@ -163,7 +170,9 @@ impl PluginGatewayRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         approvals.retain(|_, item| item.expires_at > now);
-        if approvals.contains_key(&input.preview_id) || approvals.len() >= RUOSHUI_APPROVAL_MAX_PENDING {
+        if approvals.contains_key(&input.preview_id)
+            || approvals.len() >= RUOSHUI_APPROVAL_MAX_PENDING
+        {
             return Err("ruoshui_approval_duplicate_or_capacity_reached");
         }
         approvals.insert(
@@ -173,7 +182,9 @@ impl PluginGatewayRuntime {
                 client_id: client_id.to_owned(),
                 plan_sha256: input.preview_sha256.clone(),
                 code_hash: ruoshui_code_hash(
-                    &input.preview_id, &input.approval_code, &input.preview_sha256,
+                    &input.preview_id,
+                    &input.approval_code,
+                    &input.preview_sha256,
                 ),
                 expires_at: now.saturating_add(RUOSHUI_APPROVAL_TTL_SECONDS),
             },
@@ -192,10 +203,12 @@ impl PluginGatewayRuntime {
         approval_code: &str,
         now: u64,
     ) -> Result<(), GatewayError> {
-        let fail = || GatewayError::local(
+        let fail = || {
+            GatewayError::local(
             "ruoshui_host_user_approval_not_attested",
             "Generic Bitable commit requires a recent Server-recorded exact Ruoshui operator decision; no effect dispatched",
-        );
+        )
+        };
         let mut approvals = self
             .ruoshui_operator_approvals
             .lock()
@@ -215,7 +228,6 @@ impl PluginGatewayRuntime {
         Ok(())
     }
 }
-
 
 impl PluginGatewayRuntime {
     fn remember(&self, value: PluginBinding) -> String {
@@ -913,14 +925,18 @@ fn require_ruoshui_generic_write_host_receipt(
     {
         return Ok(());
     }
-    let project = binding.project.as_ref().ok_or_else(|| GatewayError::local(
-        "ruoshui_host_project_binding_required",
-        "A real exact projectBound Plugin binding is required before generic Bitable commit",
-    ))?;
-    let values = arguments.as_object().ok_or_else(|| GatewayError::local(
-        "ruoshui_host_user_approval_not_attested",
-        "No valid bounded commit arguments",
-    ))?;
+    let project = binding.project.as_ref().ok_or_else(|| {
+        GatewayError::local(
+            "ruoshui_host_project_binding_required",
+            "A real exact projectBound Plugin binding is required before generic Bitable commit",
+        )
+    })?;
+    let values = arguments.as_object().ok_or_else(|| {
+        GatewayError::local(
+            "ruoshui_host_user_approval_not_attested",
+            "No valid bounded commit arguments",
+        )
+    })?;
     let (Some(preview_id), Some(approval_code)) = (
         values.get("preview_id").and_then(Value::as_str),
         values.get("approval_code").and_then(Value::as_str),
@@ -1884,15 +1900,33 @@ mod tests {
             )
             .unwrap();
         for (project, client, code, when) in [
-            ("agent:runner:other-identity", "ruoshui-runner-a", "ABCDEFGH", 1_001),
-            ("agent:runner:ruoshui-project-1", "other-runner", "ABCDEFGH", 1_001),
-            ("agent:runner:ruoshui-project-1", "ruoshui-runner-a", "ABCDEFGJ", 1_001),
-            ("agent:runner:ruoshui-project-1", "ruoshui-runner-a", "ABCDEFGH", 1_900),
+            (
+                "agent:runner:other-identity",
+                "ruoshui-runner-a",
+                "ABCDEFGH",
+                1_001,
+            ),
+            (
+                "agent:runner:ruoshui-project-1",
+                "other-runner",
+                "ABCDEFGH",
+                1_001,
+            ),
+            (
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                "ABCDEFGJ",
+                1_001,
+            ),
+            (
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                "ABCDEFGH",
+                1_900,
+            ),
         ] {
             let err = runtime
-                .take_ruoshui_operator_approval(
-                    project, client, &approval.preview_id, code, when,
-                )
+                .take_ruoshui_operator_approval(project, client, &approval.preview_id, code, when)
                 .expect_err("project/client/code/expiry mismatch must block");
             assert_eq!(err.code, "ruoshui_host_user_approval_not_attested");
         }
@@ -1913,7 +1947,11 @@ mod tests {
         assert_eq!(denied, Err("ruoshui_managed_operator_oauth_required"));
         // No model/API credential may create a record just by declaring an
         // Identity string equal to the expected operator.
-        assert!(runtime.ruoshui_operator_approvals.lock().unwrap().is_empty());
+        assert!(runtime
+            .ruoshui_operator_approvals
+            .lock()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1936,7 +1974,11 @@ mod tests {
         let rebooted = PluginGatewayRuntime::default();
         assert!(rebooted
             .take_ruoshui_operator_approval(
-                "project", "runner", &approval.preview_id, &approval.approval_code, 13,
+                "project",
+                "runner",
+                &approval.preview_id,
+                &approval.approval_code,
+                13,
             )
             .is_err());
     }
@@ -1944,7 +1986,8 @@ mod tests {
     #[test]
     fn ruoshui_generic_bitable_without_project_binding_never_dispatches() {
         let runtime = PluginGatewayRuntime::default();
-        let mut generic = test_binding("ruoshui-feishu-read", "commit_feishu_bitable_generic_write");
+        let mut generic =
+            test_binding("ruoshui-feishu-read", "commit_feishu_bitable_generic_write");
         generic.project = None;
         let approval = ruoshui_generic_test_approval();
         let err = require_ruoshui_generic_write_host_receipt(
