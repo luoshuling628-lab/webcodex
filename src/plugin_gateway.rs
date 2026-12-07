@@ -16,7 +16,7 @@ use crate::tool_runtime::specialized::{
     SpecializedGovernanceDenial, SpecializedOperationPolicy, SpecializedSource,
 };
 use crate::tool_runtime::{PluginToolCall, ToolResult, ToolRuntime};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -70,7 +70,8 @@ struct RuoshuiOperatorApproval {
     expires_at: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RuoshuiBitableApprovalInput {
     pub(crate) preview_id: String,
     pub(crate) approval_code: String,
@@ -1816,20 +1817,117 @@ mod tests {
         assert!(!encoded.contains("provider-a-instance"));
     }
 
+    fn ruoshui_generic_test_approval() -> RuoshuiBitableApprovalInput {
+        RuoshuiBitableApprovalInput {
+            preview_id: "a".repeat(32),
+            approval_code: "ABCDEFGH".to_string(),
+            preview_sha256: "b".repeat(64),
+        }
+    }
+
     #[test]
-    fn ruoshui_generic_bitable_commit_without_real_host_receipt_never_dispatches() {
-        let err = require_ruoshui_generic_write_host_receipt(
-            "ruoshui-feishu-read",
-            "commit_feishu_bitable_generic_write",
-        )
-        .expect_err("generic external write lacks real Host-origin proof");
+    fn ruoshui_host_approval_positive_once_and_replay_denied() {
+        let runtime = PluginGatewayRuntime::default();
+        let approval = ruoshui_generic_test_approval();
+        runtime
+            .record_ruoshui_operator_approval_at(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval,
+                1_000,
+            )
+            .expect("trusted server-only fixture may record approved exact plan");
+        runtime
+            .take_ruoshui_operator_approval(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval.preview_id,
+                &approval.approval_code,
+                1_001,
+            )
+            .expect("matching exact one-shot approval");
+        let err = runtime
+            .take_ruoshui_operator_approval(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval.preview_id,
+                &approval.approval_code,
+                1_002,
+            )
+            .expect_err("no replay allowed");
         assert_eq!(err.code, "ruoshui_host_user_approval_not_attested");
-        assert!(!err.message.contains("preview_id"));
-        assert!(!err.message.contains("approval_code"));
+    }
+
+    #[test]
+    fn ruoshui_host_approval_wrong_code_project_client_and_expiry_fail_closed() {
+        let runtime = PluginGatewayRuntime::default();
+        let approval = ruoshui_generic_test_approval();
+        runtime
+            .record_ruoshui_operator_approval_at(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval,
+                1_000,
+            )
+            .unwrap();
+        for (project, client, code, when) in [
+            ("agent:runner:other-identity", "ruoshui-runner-a", "ABCDEFGH", 1_001),
+            ("agent:runner:ruoshui-project-1", "other-runner", "ABCDEFGH", 1_001),
+            ("agent:runner:ruoshui-project-1", "ruoshui-runner-a", "ABCDEFGJ", 1_001),
+            ("agent:runner:ruoshui-project-1", "ruoshui-runner-a", "ABCDEFGH", 1_900),
+        ] {
+            let err = runtime
+                .take_ruoshui_operator_approval(
+                    project, client, &approval.preview_id, code, when,
+                )
+                .expect_err("project/client/code/expiry mismatch must block");
+            assert_eq!(err.code, "ruoshui_host_user_approval_not_attested");
+        }
+    }
+
+    #[test]
+    fn ruoshui_host_approval_malformed_duplicate_and_restart_fail_closed() {
+        let runtime = PluginGatewayRuntime::default();
+        let mut approval = ruoshui_generic_test_approval();
+        approval.preview_sha256 = "bad".into();
+        assert_eq!(
+            runtime.record_ruoshui_operator_approval_at("project", "runner", &approval, 10),
+            Err("ruoshui_exact_operator_approval_invalid"),
+        );
+        approval.preview_sha256 = "b".repeat(64);
+        runtime
+            .record_ruoshui_operator_approval_at("project", "runner", &approval, 10)
+            .unwrap();
+        assert_eq!(
+            runtime.record_ruoshui_operator_approval_at("project", "runner", &approval, 12),
+            Err("ruoshui_approval_duplicate_or_capacity_reached"),
+        );
+        let rebooted = PluginGatewayRuntime::default();
+        assert!(rebooted
+            .take_ruoshui_operator_approval(
+                "project", "runner", &approval.preview_id, &approval.approval_code, 13,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn ruoshui_generic_bitable_without_project_binding_never_dispatches() {
+        let runtime = PluginGatewayRuntime::default();
+        let mut generic = test_binding("ruoshui-feishu-read", "commit_feishu_bitable_generic_write");
+        generic.project = None;
+        let approval = ruoshui_generic_test_approval();
+        let err = require_ruoshui_generic_write_host_receipt(
+            &runtime,
+            &generic,
+            &json!({"preview_id": approval.preview_id, "approval_code": approval.approval_code}),
+        )
+        .expect_err("model cannot use a generic write without exact project binding");
+        assert_eq!(err.code, "ruoshui_host_project_binding_required");
     }
 
     #[test]
     fn ruoshui_generic_host_fence_preserves_scoped_owner_and_read_only_tools() {
+        let runtime = PluginGatewayRuntime::default();
         for tool in [
             "prepare_feishu_bitable_scoped_record",
             "commit_feishu_bitable_scoped_record",
@@ -1837,23 +1935,14 @@ mod tests {
             "prepare_feishu_bitable_generic_write",
             "reconcile_feishu_bitable_generic_write",
         ] {
+            let binding = test_binding("ruoshui-feishu-read", tool);
             assert!(
-                require_ruoshui_generic_write_host_receipt("ruoshui-feishu-read", tool).is_ok(),
-                "existing scoped Owner and read-only candidates remain unaffected: {tool}"
+                require_ruoshui_generic_write_host_receipt(&runtime, &binding, &json!({})).is_ok(),
+                "original scoped Owner and preview/read-only tools stay untouched: {tool}"
             );
         }
-        // No other provider is accidentally treated as the Ruoshui OAuth Owner.
-        assert!(require_ruoshui_generic_write_host_receipt(
-            "unrelated-provider",
-            "commit_feishu_bitable_generic_write",
-        )
-        .is_ok());
-        // Matching is exact, not based on caller-supplied substring/proxy names.
-        assert!(require_ruoshui_generic_write_host_receipt(
-            "ruoshui-feishu-bitable-router",
-            "commit_feishu_bitable_generic_write",
-        )
-        .is_ok());
+        let other = test_binding("unrelated-provider", "commit_feishu_bitable_generic_write");
+        assert!(require_ruoshui_generic_write_host_receipt(&runtime, &other, &json!({})).is_ok());
     }
 
     #[test]
