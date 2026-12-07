@@ -184,6 +184,8 @@ pub(super) async fn post(req: &mut Request, depot: &mut Depot, res: &mut Respons
             || input.message != "Ruoshui Bitable exact plan approval (details withheld)"
             || project.is_none()
             || auth.managed_oauth_window_identity().is_none()
+            || !auth.has_scope(crate::auth::SCOPE_PLUGIN_INVOKE)
+            || !auth.has_scope(crate::auth::SCOPE_PROJECT_WRITE)
         {
             return render_error(
                 res,
@@ -193,7 +195,19 @@ pub(super) async fn post(req: &mut Request, depot: &mut Depot, res: &mut Respons
                 },
             );
         }
-        project
+        // Bind a Server-resolved Project to its exact Runner; never assume
+        // the OAuth app client_id is a Runner transport identity.
+        let project = project.expect("checked above");
+        let resolved = match runtime.resolve_project_input_for_auth(&project, Some(&auth)).await {
+            Ok(value) if value.resolved_id == project && !value.config.client_id.is_empty() => value,
+            _ => {
+                return render_error(res, RuntimeConsoleError::Request {
+                    status: 403,
+                    message: "exact operator Project and Runner binding unavailable",
+                });
+            }
+        };
+        Some((project, resolved.config.client_id))
     } else {
         None
     };
@@ -213,9 +227,9 @@ pub(super) async fn post(req: &mut Request, depot: &mut Depot, res: &mut Respons
         )
         .await;
     if result.success {
-        if let (Some(approval), Some(project)) = (
+        if let (Some(approval), Some((project, runner_client_id))) = (
             &input.ruoshui_bitable_approval,
-            ruoshui_approval_context.as_deref(),
+            ruoshui_approval_context.as_ref(),
         ) {
             // A retried HTTP delivery is NOT a fresh human confirmation.
             // Fail closed on replay or on a missing/unauthorized operator.
@@ -228,18 +242,9 @@ pub(super) async fn post(req: &mut Request, depot: &mut Depot, res: &mut Respons
                     },
                 );
             }
-            let Some((_, client_id)) = auth.managed_oauth_window_identity() else {
-                return render_error(
-                    res,
-                    RuntimeConsoleError::Request {
-                        status: 403,
-                        message: "managed Ruoshui operator credential unavailable",
-                    },
-                );
-            };
             if runtime
                 .plugin_gateway
-                .record_ruoshui_operator_approval(&auth, project, client_id, approval)
+                .record_ruoshui_operator_approval(&auth, project, runner_client_id, approval)
                 .is_err()
             {
                 return render_error(
