@@ -178,18 +178,20 @@ pub(super) async fn post(req: &mut Request, depot: &mut Depot, res: &mut Respons
     // to a model-provided Identity or an API/Runner credential.
     let ruoshui_approval_context = if input.ruoshui_bitable_approval.is_some() {
         let bound_session = input.context_session_id.as_deref();
-        let project = bound_session
-            .and_then(|sid| runtime.sessions.session_project(sid).flatten());
+        let project = bound_session.and_then(|sid| runtime.sessions.session_project(sid).flatten());
         if input.kind.as_deref() != Some("decision")
             || input.requires_ack != Some(true)
             || input.message != "Ruoshui Bitable exact plan approval (details withheld)"
             || project.is_none()
             || auth.managed_oauth_window_identity().is_none()
         {
-            return render_error(res, RuntimeConsoleError::Request {
-                status: 403,
-                message: "verified Ruoshui operator decision context required",
-            });
+            return render_error(
+                res,
+                RuntimeConsoleError::Request {
+                    status: 403,
+                    message: "verified Ruoshui operator decision context required",
+                },
+            );
         }
         project
     } else {
@@ -211,32 +213,42 @@ pub(super) async fn post(req: &mut Request, depot: &mut Depot, res: &mut Respons
         )
         .await;
     if result.success {
-        if let (Some(approval), Some(project)) =
-            (&input.ruoshui_bitable_approval, ruoshui_approval_context.as_deref())
-        {
+        if let (Some(approval), Some(project)) = (
+            &input.ruoshui_bitable_approval,
+            ruoshui_approval_context.as_deref(),
+        ) {
             // A retried HTTP delivery is NOT a fresh human confirmation.
             // Fail closed on replay or on a missing/unauthorized operator.
             if result.output["replayed"] != false {
-                return render_error(res, RuntimeConsoleError::Request {
-                    status: 409,
-                    message: "replayed operator decision cannot authorize a write",
-                });
+                return render_error(
+                    res,
+                    RuntimeConsoleError::Request {
+                        status: 409,
+                        message: "replayed operator decision cannot authorize a write",
+                    },
+                );
             }
             let Some((_, client_id)) = auth.managed_oauth_window_identity() else {
-                return render_error(res, RuntimeConsoleError::Request {
-                    status: 403,
-                    message: "managed Ruoshui operator credential unavailable",
-                });
+                return render_error(
+                    res,
+                    RuntimeConsoleError::Request {
+                        status: 403,
+                        message: "managed Ruoshui operator credential unavailable",
+                    },
+                );
             };
             if runtime
                 .plugin_gateway
                 .record_ruoshui_operator_approval(&auth, project, client_id, approval)
                 .is_err()
             {
-                return render_error(res, RuntimeConsoleError::Request {
-                    status: 403,
-                    message: "Ruoshui exact operator approval not admitted",
-                });
+                return render_error(
+                    res,
+                    RuntimeConsoleError::Request {
+                        status: 403,
+                        message: "Ruoshui exact operator approval not admitted",
+                    },
+                );
             }
         }
     }
