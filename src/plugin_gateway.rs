@@ -979,6 +979,59 @@ async fn observe_effective_provider_tools(
 /// approval enrollment must replace this denial with validation of a genuine
 /// non-model-origin, single-use receipt before dispatch. Never add an
 /// allow=true option, model-supplied identity, or self-attesting callback.
+
+fn ruoshui_sign_read_only_host_identity(
+    binding: &PluginBinding,
+    arguments: &Value,
+) -> Result<Option<Value>, GatewayError> {
+    if binding.provider_id != "ruoshui-feishu-read"
+        || !matches!(
+            binding.tool_name.as_str(),
+            "prepare_feishu_bitable_generic_write" | "reconcile_feishu_bitable_generic_write"
+        )
+    {
+        return Ok(None);
+    }
+    let invalid = || GatewayError::local(
+        "ruoshui_read_host_identity_not_attested",
+        "Generic Feishu GET-only tool requires an enrolled exact Ruoshui Project and Host public-key authority",
+    );
+    let project = binding.project.as_ref().ok_or_else(invalid)?;
+    let allowed = std::env::var(RUOSHUI_PROJECTS_ENV).map_err(|_| invalid())?;
+    if !allowed.split(',').map(str::trim).any(|x| x == project.canonical_id) {
+        return Err(invalid());
+    }
+    if arguments.get("host_read_receipt").is_some() {
+        return Err(GatewayError::local(
+            "ruoshui_model_attestation_injection_denied",
+            "Read-only Host proof cannot be supplied in caller tool arguments",
+        ));
+    }
+    let key_bytes = B64_STANDARD.decode(
+        std::env::var(RUOSHUI_ED25519_KEY_ENV).map_err(|_| invalid())?.as_bytes()
+    ).map_err(|_| invalid())?;
+    let key = Ed25519KeyPair::from_pkcs8(&key_bytes).map_err(|_| invalid())?;
+    let issued = ruoshui_now_seconds();
+    let fingerprint = format!("{:x}", Sha256::digest(
+        serde_json::to_vec(arguments).map_err(|_| invalid())?
+    ));
+    let claims = json!({
+        "v": 1, "aud": "ruoshui-feishu-generic-read-v1",
+        "iss": "webcodex-ruoshui-host", "identity": "ruoshui",
+        "provider": "ruoshui-feishu-read",
+        "tool": binding.tool_name,
+        "project": project.canonical_id, "runner": binding.client_id,
+        "request_sha256": fingerprint,
+        "iat": issued, "exp": issued.saturating_add(90),
+        "nonce": uuid::Uuid::new_v4().to_string(),
+    });
+    let bytes = serde_json::to_vec(&claims).map_err(|_| invalid())?;
+    Ok(Some(json!({
+        "claims": claims,
+        "sig": URL_SAFE_NO_PAD.encode(key.sign(&bytes).as_ref()),
+    })))
+}
+
 fn require_ruoshui_generic_write_host_receipt(
     runtime: &PluginGatewayRuntime,
     binding: &PluginBinding,
@@ -1115,6 +1168,12 @@ async fn call_plugin(
     // ChatGPT Identity or real user turn authorized a generic Feishu write.
     // Keep the existing four-table scoped Owner and every unrelated provider
     // unchanged; block only this not-yet-admitted generic mutation.
+    if let Some(read_receipt) = ruoshui_sign_read_only_host_identity(&observed, &arguments)? {
+        let Some(params) = arguments.as_object_mut() else { unreachable!() };
+        params.insert("host_read_receipt".into(), read_receipt);
+        validate_json_value(&arguments, PLUGIN_MAX_ARGUMENT_BYTES, "Host-attested GET parameters")
+            .map_err(|_| GatewayError::local("ruoshui_attestation_out_of_bounds", "Host read proof too large"))?;
+    }
     if let Some(receipt) = require_ruoshui_generic_write_host_receipt(
         &runtime.plugin_gateway, &observed, &arguments,
     )? {
