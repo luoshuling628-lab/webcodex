@@ -16,10 +16,13 @@ use crate::tool_runtime::specialized::{
     SpecializedGovernanceDenial, SpecializedOperationPolicy, SpecializedSource,
 };
 use crate::tool_runtime::{PluginToolCall, ToolResult, ToolRuntime};
+use base64::{
+    engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use base64::{engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE_NO_PAD}, Engine as _};
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -263,13 +266,18 @@ fn ruoshui_sign_receipt_with_key(
     expires_at: u64,
     key_pkcs8: &[u8],
 ) -> Result<Value, GatewayError> {
-    let invalid = || GatewayError::local(
-        "ruoshui_host_signing_key_not_enrolled",
-        "Cannot attest Ruoshui generic Bitable approval without Server-only Ed25519 key",
-    );
+    let invalid = || {
+        GatewayError::local(
+            "ruoshui_host_signing_key_not_enrolled",
+            "Cannot attest Ruoshui generic Bitable approval without Server-only Ed25519 key",
+        )
+    };
     let key = Ed25519KeyPair::from_pkcs8(key_pkcs8).map_err(|_| invalid())?;
     let Some(project) = binding.project.as_ref() else {
-        return Err(GatewayError::local("ruoshui_host_project_binding_required", "Exact project required"));
+        return Err(GatewayError::local(
+            "ruoshui_host_project_binding_required",
+            "Exact project required",
+        ));
     };
     let claims = json!({
         "v": 1,
@@ -992,13 +1000,19 @@ fn ruoshui_sign_read_only_host_identity(
     {
         return Ok(None);
     }
-    let invalid = || GatewayError::local(
+    let invalid = || {
+        GatewayError::local(
         "ruoshui_read_host_identity_not_attested",
         "Generic Feishu GET-only tool requires an enrolled exact Ruoshui Project and Host public-key authority",
-    );
+    )
+    };
     let project = binding.project.as_ref().ok_or_else(invalid)?;
     let allowed = std::env::var(RUOSHUI_PROJECTS_ENV).map_err(|_| invalid())?;
-    if !allowed.split(',').map(str::trim).any(|x| x == project.canonical_id) {
+    if !allowed
+        .split(',')
+        .map(str::trim)
+        .any(|x| x == project.canonical_id)
+    {
         return Err(invalid());
     }
     if arguments.get("host_read_receipt").is_some() {
@@ -1007,14 +1021,19 @@ fn ruoshui_sign_read_only_host_identity(
             "Read-only Host proof cannot be supplied in caller tool arguments",
         ));
     }
-    let key_bytes = B64_STANDARD.decode(
-        std::env::var(RUOSHUI_ED25519_KEY_ENV).map_err(|_| invalid())?.as_bytes()
-    ).map_err(|_| invalid())?;
+    let key_bytes = B64_STANDARD
+        .decode(
+            std::env::var(RUOSHUI_ED25519_KEY_ENV)
+                .map_err(|_| invalid())?
+                .as_bytes(),
+        )
+        .map_err(|_| invalid())?;
     let key = Ed25519KeyPair::from_pkcs8(&key_bytes).map_err(|_| invalid())?;
     let issued = ruoshui_now_seconds();
-    let fingerprint = format!("{:x}", Sha256::digest(
-        serde_json::to_vec(arguments).map_err(|_| invalid())?
-    ));
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(arguments).map_err(|_| invalid())?)
+    );
     let claims = json!({
         "v": 1, "aud": "ruoshui-feishu-generic-read-v1",
         "iss": "webcodex-ruoshui-host", "identity": "ruoshui",
@@ -1076,23 +1095,43 @@ fn require_ruoshui_generic_write_host_receipt(
     // Enroll/load the signer BEFORE consuming the approval; no server key
     // means no dispatch, not a model-side fallback.
     let encoded = std::env::var(RUOSHUI_ED25519_KEY_ENV).map_err(|_| {
-        GatewayError::local("ruoshui_host_signing_key_not_enrolled", "Server-only Host approval signer missing")
+        GatewayError::local(
+            "ruoshui_host_signing_key_not_enrolled",
+            "Server-only Host approval signer missing",
+        )
     })?;
     let pkcs8 = B64_STANDARD.decode(encoded.as_bytes()).map_err(|_| {
-        GatewayError::local("ruoshui_host_signing_key_invalid", "Server-only signer is not base64 PKCS8")
+        GatewayError::local(
+            "ruoshui_host_signing_key_invalid",
+            "Server-only signer is not base64 PKCS8",
+        )
     })?;
     let now = ruoshui_now_seconds();
     // Key parser is also invoked by the signing helper. This is intentional:
     // reject invalid enrollment before any one-shot authorization is consumed.
     Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| {
-        GatewayError::local("ruoshui_host_signing_key_invalid", "Server-only signer is not Ed25519 PKCS8")
+        GatewayError::local(
+            "ruoshui_host_signing_key_invalid",
+            "Server-only signer is not Ed25519 PKCS8",
+        )
     })?;
     let approved_expires = runtime.take_ruoshui_operator_approval(
-        &project.canonical_id, &binding.client_id, preview_id,
-        approval_code, plan_sha256, now,
+        &project.canonical_id,
+        &binding.client_id,
+        preview_id,
+        approval_code,
+        plan_sha256,
+        now,
     )?;
-    ruoshui_sign_receipt_with_key(binding, preview_id, plan_sha256, now, approved_expires, &pkcs8)
-        .map(Some)
+    ruoshui_sign_receipt_with_key(
+        binding,
+        preview_id,
+        plan_sha256,
+        now,
+        approved_expires,
+        &pkcs8,
+    )
+    .map(Some)
 }
 
 async fn call_plugin(
@@ -1169,18 +1208,40 @@ async fn call_plugin(
     // Keep the existing four-table scoped Owner and every unrelated provider
     // unchanged; block only this not-yet-admitted generic mutation.
     if let Some(read_receipt) = ruoshui_sign_read_only_host_identity(&observed, &arguments)? {
-        let Some(params) = arguments.as_object_mut() else { unreachable!() };
+        let Some(params) = arguments.as_object_mut() else {
+            unreachable!()
+        };
         params.insert("host_read_receipt".into(), read_receipt);
-        validate_json_value(&arguments, PLUGIN_MAX_ARGUMENT_BYTES, "Host-attested GET parameters")
-            .map_err(|_| GatewayError::local("ruoshui_attestation_out_of_bounds", "Host read proof too large"))?;
+        validate_json_value(
+            &arguments,
+            PLUGIN_MAX_ARGUMENT_BYTES,
+            "Host-attested GET parameters",
+        )
+        .map_err(|_| {
+            GatewayError::local(
+                "ruoshui_attestation_out_of_bounds",
+                "Host read proof too large",
+            )
+        })?;
     }
-    if let Some(receipt) = require_ruoshui_generic_write_host_receipt(
-        &runtime.plugin_gateway, &observed, &arguments,
-    )? {
-        let Some(params) = arguments.as_object_mut() else { unreachable!() };
+    if let Some(receipt) =
+        require_ruoshui_generic_write_host_receipt(&runtime.plugin_gateway, &observed, &arguments)?
+    {
+        let Some(params) = arguments.as_object_mut() else {
+            unreachable!()
+        };
         params.insert("host_approval_receipt".into(), receipt);
-        validate_json_value(&arguments, PLUGIN_MAX_ARGUMENT_BYTES, "host-attested tool arguments")
-            .map_err(|_| GatewayError::local("ruoshui_attestation_out_of_bounds", "Signed receipt exceeds transport limit"))?;
+        validate_json_value(
+            &arguments,
+            PLUGIN_MAX_ARGUMENT_BYTES,
+            "host-attested tool arguments",
+        )
+        .map_err(|_| {
+            GatewayError::local(
+                "ruoshui_attestation_out_of_bounds",
+                "Signed receipt exceeds transport limit",
+            )
+        })?;
     }
 
     // Deliberately do not re-list/re-resolve the provider here. The exact
