@@ -75,6 +75,7 @@ export function WindowCollaboration({
   const [ruoshuiPlanSha256, setRuoshuiPlanSha256] = useState("");
   const [ruoshuiApprovalBusy, setRuoshuiApprovalBusy] = useState(false);
   const [ruoshuiApprovalStatus, setRuoshuiApprovalStatus] = useState<"idle" | "success" | "denied" | "unknown">("idle");
+  const [ruoshuiApprovalOpen, setRuoshuiApprovalOpen] = useState(false);
   const followLatest = useRef(true);
   const [hasNewMessages, setHasNewMessages] = useState(false);
   const threadRef = useRef<HTMLDivElement | null>(null);
@@ -103,6 +104,7 @@ export function WindowCollaboration({
     setMessage(""); followLatest.current = true; setHasNewMessages(false); historyAnchor.current = null;
     setRuoshuiPreviewId(""); setRuoshuiApprovalCode(""); setRuoshuiPlanSha256("");
     setRuoshuiApprovalStatus("idle");
+    setRuoshuiApprovalOpen(false);
   }, [client, windowKey]);
   const sendError = state.sendError === "conflict"
     ? t("Message could not be sent. Send it again.")
@@ -372,8 +374,12 @@ export function WindowCollaboration({
         )}
       </form>
       {selectedSessionId && state.transcript?.can_send && (
-        <details className="window-collaboration-ruoshui-approval" aria-label="Ruoshui Feishu manual approval">
-          <summary>若水飞书：单次写入确认 / Exact write approval</summary>
+        <details open={ruoshuiApprovalOpen} className="window-collaboration-ruoshui-approval" aria-label="Ruoshui Feishu manual approval">
+          <summary onClick={event => {
+            event.preventDefault();
+            setRuoshuiApprovalOpen(open => !open);
+          }}>若水飞书：单次写入确认 / Exact write approval</summary>
+          {ruoshuiApprovalOpen && (<>
           <p>
             先核对 ChatGPT 里的 Base、Table、操作、记录数和计划 SHA-256。
             这里由已登录的 WebCodex 操作员手动确认，不会直接向飞书写入。
@@ -405,6 +411,7 @@ export function WindowCollaboration({
           {ruoshuiApprovalStatus === "success" && <p role="status">Host 已登记一次性批准。仍须由正式 Owner 通过独立回执验证后才能写入。</p>}
           {ruoshuiApprovalStatus === "denied" && <p role="alert">Host 拒绝批准：检查当前操作员身份、Runner、Session 和计划信息。</p>}
           {ruoshuiApprovalStatus === "unknown" && <p role="alert">登记结果不确定：不要重复提交旧批准码，请取得新的 Preview。</p>}
+          </>)}
         </details>
       )}
     </section>
