@@ -272,6 +272,31 @@ pub(crate) fn validate_signed_topic_parent_digest(
     Ok(())
 }
 
+/// Compare the authenticated Topic receipt's Canonical Git Blob binding
+/// against the *Topic* Skill binding, not the current Opportunity binding.
+/// PR #420 independently pins distinct Skill blobs for these two stages.
+pub(crate) fn verify_distinct_signed_topic_binding(
+    expected_topic_sha: &str,
+    actual_signed_topic_sha: &str,
+    opportunity_sha: &str,
+) -> Result<(), &'static str> {
+    let valid = |s: &str| {
+        s.len() == 40
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    if !valid(expected_topic_sha)
+        || !valid(opportunity_sha)
+        || expected_topic_sha == opportunity_sha
+    {
+        return Err("S03_HOST_PARENT_TOPIC_BINDING_INVALID");
+    }
+    if actual_signed_topic_sha != expected_topic_sha {
+        return Err("S03_HOST_SIGNED_TOPIC_PARENT_BINDING_MISMATCH");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +561,25 @@ mod tests {
             )
             .unwrap_err(),
             "S03_HOST_SKILL_INCOMPLETE"
+        );
+    }
+    #[test]
+    fn signed_topic_and_opportunity_bind_distinct_canonical_git_blobs() {
+        let topic = "b".repeat(40);
+        let opportunity = "a".repeat(40);
+        assert!(verify_distinct_signed_topic_binding(&topic, &topic, &opportunity).is_ok());
+        assert_eq!(
+            verify_distinct_signed_topic_binding(&topic, &opportunity, &opportunity).unwrap_err(),
+            "S03_HOST_SIGNED_TOPIC_PARENT_BINDING_MISMATCH"
+        );
+        assert_eq!(
+            verify_distinct_signed_topic_binding(&opportunity, &opportunity, &opportunity)
+                .unwrap_err(),
+            "S03_HOST_PARENT_TOPIC_BINDING_INVALID"
+        );
+        assert_eq!(
+            verify_distinct_signed_topic_binding("f_bad_sha", &topic, &opportunity).unwrap_err(),
+            "S03_HOST_PARENT_TOPIC_BINDING_INVALID"
         );
     }
 }

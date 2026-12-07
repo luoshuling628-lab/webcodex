@@ -542,6 +542,9 @@ impl ToolRuntime {
         provider_id: String,
         request_id: String,
         binding_sha: String,
+        // Only Opportunity uses the **Topic** binding; these two canonical
+        // Skill Git blob SHAs are distinct, as required by PR #420.
+        expected_topic_binding_sha: Option<String>,
         source_body: String,
         expected_source_sha256: String,
         stage: super::host_proof::HostModelEventKind,
@@ -604,12 +607,26 @@ impl ToolRuntime {
             .await?;
         let parent_text = match stage {
             super::host_proof::HostModelEventKind::S03TopicExecution => {
-                if parent_receipt_ref.is_some() || verified_parent_output.is_some() {
+                if expected_topic_binding_sha.is_some()
+                    || parent_receipt_ref.is_some()
+                    || verified_parent_output.is_some()
+                {
                     return Err("S03_HOST_TOPIC_PARENT_FORBIDDEN".into());
                 }
                 None
             }
             super::host_proof::HostModelEventKind::S03OpportunityExecution => {
+                let topic_binding_sha = expected_topic_binding_sha
+                    .as_deref()
+                    .ok_or("S03_HOST_PARENT_TOPIC_BINDING_REQUIRED")?;
+                if topic_binding_sha.len() != 40
+                    || !topic_binding_sha
+                        .bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                    || topic_binding_sha == binding_sha
+                {
+                    return Err("S03_HOST_PARENT_TOPIC_BINDING_INVALID".into());
+                }
                 let parent_ref = parent_receipt_ref
                     .as_deref()
                     .ok_or("S03_HOST_PARENT_TOPIC_RECEIPT_REQUIRED")?;
@@ -624,6 +641,12 @@ impl ToolRuntime {
                     .read(parent_ref)?
                     .ok_or("S03_HOST_PARENT_TOPIC_RECEIPT_NOT_FOUND")?;
                 let claim = &parent["claim"];
+                super::s03_host_boundary::verify_distinct_signed_topic_binding(
+                    topic_binding_sha,
+                    claim["binding_sha"].as_str().unwrap_or_default(),
+                    &binding_sha,
+                )
+                .map_err(str::to_string)?;
                 let sha = Sha256::digest(text.as_bytes())
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
@@ -632,7 +655,6 @@ impl ToolRuntime {
                     || claim["project"] != resolved.resolved_id
                     || claim["request_id"] != request_id
                     || claim["source_sha256"] != expected_source_sha256
-                    || claim["binding_sha"] != binding_sha
                     || claim["phase"] != "candidate"
                     || claim["model_output_sha256"] != sha
                 {
