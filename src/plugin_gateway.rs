@@ -115,10 +115,10 @@ fn ruoshui_now_seconds() -> u64 {
 }
 
 impl PluginGatewayRuntime {
-    /// Record only an already-authenticated, explicit Runtime Console operator
-    /// gesture. The caller passes identity resolved from managed OAuth on the
-    /// Server; ordinary model-facing plugin_tool has no issuance path.
-    pub(crate) fn record_ruoshui_operator_approval(
+    /// Verify an authenticated operator's exact Project/Runner/plan before
+    /// creating even an audit message. A failed enrollment must not leave a
+    /// misleading durable "approved" operator message behind.
+    pub(crate) fn check_ruoshui_operator_approval(
         &self,
         auth: &AuthContext,
         project: &str,
@@ -153,8 +153,19 @@ impl PluginGatewayRuntime {
         {
             return Err("ruoshui_exact_operator_approval_invalid");
         }
-        // The Project resolver supplies the actual Runner client_id. OAuth's
-        // allowed_client_id is the authorization client, not the Runner.
+        Ok(())
+    }
+
+    /// An operator click must pass the same checks again immediately before
+    /// the Server stores its one-shot proof. No model-facing ingress exists.
+    pub(crate) fn record_ruoshui_operator_approval(
+        &self,
+        auth: &AuthContext,
+        project: &str,
+        expected_client_id: &str,
+        input: &RuoshuiBitableApprovalInput,
+    ) -> Result<(), &'static str> {
+        self.check_ruoshui_operator_approval(auth, project, expected_client_id, input)?;
         self.record_ruoshui_operator_approval_at(
             project,
             expected_client_id,
