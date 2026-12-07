@@ -6,6 +6,7 @@
 //! This correlator never signs receipts or authorizes Runtime auto-dispatch.
 
 use super::host_proof::{HostModelEventKind, ServerObservedModelTerminal, VerifiedAcpTransport};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone)]
@@ -281,6 +282,37 @@ pub(crate) fn validate_signed_topic_parent_digest(
         HostModelEventKind::WechatVisualCompletion => {
             return Err("S03_HOST_STAGE_KIND_NOT_ADMITTED");
         }
+    }
+    Ok(())
+}
+
+/// Git's SHA-1 object identity of the *exact* source-locked Skill bytes.
+/// This is strictly a byte-identity check; an authenticated Canonical owner
+/// must independently attest which Git blob is authorized for this stage.
+/// SHA-1 is required for compatibility with the legacy Git blob ID format,
+/// NOT as a replacement for the SHA-256 of the installed active package.
+pub(crate) fn verify_canonical_skill_git_blob(
+    installed_skill_bytes: &str,
+    expected_canonical_git_blob: &str,
+) -> Result<(), &'static str> {
+    if expected_canonical_git_blob.len() != 40
+        || !expected_canonical_git_blob
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err("S03_HOST_CANONICAL_SKILL_BLOB_INVALID");
+    }
+    let bytes = installed_skill_bytes.as_bytes();
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {}\0", bytes.len()).as_bytes());
+    hasher.update(bytes);
+    let actual = hasher.finalize();
+    let actual_hex = actual
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    if actual_hex != expected_canonical_git_blob {
+        return Err("S03_HOST_CANONICAL_SKILL_BLOB_MISMATCH");
     }
     Ok(())
 }
@@ -614,6 +646,29 @@ mod tests {
             )
             .unwrap_err(),
             "S03_HOST_OPERATOR_SKILL_FULL_BYTES_SHA_MISMATCH"
+        );
+    }
+
+    #[test]
+    fn authentic_git_blob_matches_bytes_and_trailing_lf_exactly() {
+        // git hash-object --stdin of "hello\n" is the published Git SHA-1 below.
+        let git_blob = "ce013625030ba8dba906f756967f9e9ca394464a";
+        assert!(verify_canonical_skill_git_blob("hello\n", git_blob).is_ok());
+        assert_eq!(
+            verify_canonical_skill_git_blob("hello", git_blob).unwrap_err(),
+            "S03_HOST_CANONICAL_SKILL_BLOB_MISMATCH"
+        );
+        assert_eq!(
+            verify_canonical_skill_git_blob("Hello\n", git_blob).unwrap_err(),
+            "S03_HOST_CANONICAL_SKILL_BLOB_MISMATCH"
+        );
+        assert_eq!(
+            verify_canonical_skill_git_blob("hello\n", &"a".repeat(40)).unwrap_err(),
+            "S03_HOST_CANONICAL_SKILL_BLOB_MISMATCH"
+        );
+        assert_eq!(
+            verify_canonical_skill_git_blob("hello\n", "not-a-git-sha").unwrap_err(),
+            "S03_HOST_CANONICAL_SKILL_BLOB_INVALID"
         );
     }
 

@@ -605,6 +605,11 @@ impl ToolRuntime {
                 auth,
             )
             .await?;
+        // Even an authentic active managed package may have been installed
+        // from a different Git revision. Match the exact Git object bytes to
+        // the Canonical S03 binding independently supplied by the Owner.
+        super::s03_host_boundary::verify_canonical_skill_git_blob(&skill_text, &binding_sha)
+            .map_err(str::to_string)?;
         let parent_text = match stage {
             super::host_proof::HostModelEventKind::S03TopicExecution => {
                 if expected_topic_binding_sha.is_some()
