@@ -60,6 +60,7 @@ pub(crate) struct PluginGatewayRuntime {
 const RUOSHUI_APPROVAL_TTL_SECONDS: u64 = 900;
 const RUOSHUI_APPROVAL_MAX_PENDING: usize = 128;
 const RUOSHUI_APPROVER_ENV: &str = "WEBCODEX_RUOSHUI_OPERATOR_USER_ID";
+const RUOSHUI_PROJECTS_ENV: &str = "WEBCODEX_RUOSHUI_APPROVED_PROJECT_IDS";
 
 #[derive(Debug, Clone)]
 struct RuoshuiOperatorApproval {
@@ -124,6 +125,18 @@ impl PluginGatewayRuntime {
             .map_err(|_| "ruoshui_operator_identity_not_enrolled")?;
         if configured_user.is_empty() || user_id != configured_user {
             return Err("ruoshui_operator_identity_not_enrolled");
+        }
+        // A shared account may host other Identities. Even an authenticated
+        // Ruoshui operator cannot endorse an arbitrary other Project.
+        let allowed_projects = std::env::var(RUOSHUI_PROJECTS_ENV)
+            .map_err(|_| "ruoshui_project_not_enrolled")?;
+        if !allowed_projects
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .any(|p| p == project)
+        {
+            return Err("ruoshui_project_not_enrolled");
         }
         if !auth.has_scope(SCOPE_PLUGIN_INVOKE)
             || client_id != expected_client_id
@@ -1883,6 +1896,24 @@ mod tests {
                 .expect_err("project/client/code/expiry mismatch must block");
             assert_eq!(err.code, "ruoshui_host_user_approval_not_attested");
         }
+    }
+
+    #[test]
+    fn ruoshui_host_approval_denies_model_or_unenrolled_credentials() {
+        let runtime = PluginGatewayRuntime::default();
+        let mut model = AuthContext::new(crate::auth::AuthKind::ApiToken);
+        model.user_id = Some("ruoshui".into());
+        model.scopes.push(SCOPE_PLUGIN_INVOKE.to_string());
+        let denied = runtime.record_ruoshui_operator_approval(
+            &model,
+            "agent:runner:ruoshui-project-1",
+            "ruoshui-runner-a",
+            &ruoshui_generic_test_approval(),
+        );
+        assert_eq!(denied, Err("ruoshui_managed_operator_oauth_required"));
+        // No model/API credential may create a record just by declaring an
+        // Identity string equal to the expected operator.
+        assert!(runtime.ruoshui_operator_approvals.lock().unwrap().is_empty());
     }
 
     #[test]
