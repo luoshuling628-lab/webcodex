@@ -1144,9 +1144,7 @@ fn ruoshui_preflight_generic_signed_receipt_schema(
 /// verify a real platform-trusted source/permission/runtime/action receipt.
 /// Never infer it from user-supplied tool JSON, projectBound, OAuth scopes,
 /// Window provenance markers or mutable environment flags.
-fn ruoshui_require_chatgpt_action_provenance(
-    binding: &PluginBinding,
-) -> Result<(), GatewayError> {
+fn ruoshui_require_chatgpt_action_provenance(binding: &PluginBinding) -> Result<(), GatewayError> {
     if binding.provider_id != "ruoshui-feishu-read"
         || binding.tool_name != "commit_feishu_bitable_generic_write"
     {
