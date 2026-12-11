@@ -1146,13 +1146,16 @@ fn ruoshui_preflight_generic_signed_receipt_schema(
 /// Window provenance markers or mutable environment flags.
 fn ruoshui_require_chatgpt_action_provenance(binding: &PluginBinding) -> Result<(), GatewayError> {
     if binding.provider_id != "ruoshui-feishu-read"
-        || binding.tool_name != "commit_feishu_bitable_generic_write"
+        || !matches!(
+            binding.tool_name.as_str(),
+            "commit_feishu_bitable_generic_write" | "commit_feishu_doc_comment"
+        )
     {
         return Ok(());
     }
     Err(GatewayError::local(
         "HOST_ACTION_PROVENANCE_UNAVAILABLE",
-        "Generic Bitable mutation has no independently verified ChatGPT user-action origin; WebCodex Console OAuth approval is not an alternative and no effect was dispatched",
+        "Protected Feishu mutation has no independently verified ChatGPT user-action origin; WebCodex Console OAuth approval is not an alternative and no effect was dispatched",
     ))
 }
 
@@ -2423,6 +2426,19 @@ mod tests {
     }
 
     #[test]
+    fn ruoshui_doc_comment_commit_requires_independent_chatgpt_user_action_provenance() {
+        let comment = test_binding("ruoshui-feishu-read", "commit_feishu_doc_comment");
+        let err = ruoshui_require_chatgpt_action_provenance(&comment)
+            .expect_err("a registered comment commit must not bypass the Host-origin gate");
+        assert_eq!(err.code, "HOST_ACTION_PROVENANCE_UNAVAILABLE");
+
+        // This trust boundary is provider-specific; other provider tools retain
+        // their independent admission rules.
+        let other = test_binding("another-provider", "commit_feishu_doc_comment");
+        assert!(ruoshui_require_chatgpt_action_provenance(&other).is_ok());
+    }
+
+    #[test]
     fn ruoshui_chatgpt_native_gate_preserves_existing_scoped_and_get_only_tools() {
         for name in [
             "read_feishu_base_records",
@@ -2431,6 +2447,9 @@ mod tests {
             "reconcile_feishu_bitable_scoped_record",
             "prepare_feishu_bitable_generic_write",
             "reconcile_feishu_bitable_generic_write",
+            "prepare_feishu_doc_comment",
+            "read_feishu_doc_comments",
+            "reconcile_feishu_doc_comment",
         ] {
             let binding = test_binding("ruoshui-feishu-read", name);
             assert!(
