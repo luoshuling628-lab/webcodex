@@ -1051,6 +1051,87 @@ fn ruoshui_sign_read_only_host_identity(
     })))
 }
 
+/// Preflight the *actual* frozen Native Tool input schema before consuming a
+/// one-shot Host operator approval. The future signed receipt is appended by
+/// the Server, not accepted from tool arguments. Runner rechecks this same
+/// schema after dispatch, but discovering a mismatch after consumption loses
+/// the real operator's single-use approval without executing the action.
+fn ruoshui_preflight_generic_signed_receipt_schema(
+    binding: &PluginBinding,
+    arguments: &Value,
+) -> Result<(), GatewayError> {
+    if binding.provider_id != "ruoshui-feishu-read"
+        || binding.tool_name != "commit_feishu_bitable_generic_write"
+    {
+        return Ok(());
+    }
+    if !binding.schema.project_bound {
+        return Err(GatewayError::local(
+            "ruoshui_generic_write_project_bound_schema_required",
+            "Generic Bitable mutation requires a real projectBound Native Tool schema",
+        ));
+    }
+    let project = binding.project.as_ref().ok_or_else(|| {
+        GatewayError::local(
+            "ruoshui_host_project_binding_required",
+            "Exact source-locked Project required before generic Bitable commit",
+        )
+    })?;
+    if arguments.get("host_approval_receipt").is_some() {
+        return Err(GatewayError::local(
+            "ruoshui_model_attestation_injection_denied",
+            "Host approval receipt may never originate in model arguments",
+        ));
+    }
+    // Preserve the original explicit missing-approval denial for incomplete
+    // model arguments; never create or consume a Host approval here.
+    let (Some(preview_id), Some(_approval_code), Some(plan_sha256)) = (
+        arguments.get("preview_id").and_then(Value::as_str),
+        arguments.get("approval_code").and_then(Value::as_str),
+        arguments.get("preview_sha256").and_then(Value::as_str),
+    ) else {
+        return Ok(());
+    };
+    let mut probe = arguments.clone();
+    let Some(fields) = probe.as_object_mut() else {
+        return Err(GatewayError::local(
+            "ruoshui_host_user_approval_not_attested",
+            "Generic write arguments must be a JSON object",
+        ));
+    };
+    let now = ruoshui_now_seconds();
+    // This inert *shape probe* is NEVER signed, transmitted, persisted or
+    // accepted as authority. Actual signing still requires the independent
+    // managed OAuth operator confirmation and Server-private key.
+    fields.insert(
+        "host_approval_receipt".into(),
+        json!({
+            "claims": {
+                "v": 1,
+                "aud": "ruoshui-feishu-generic-owner-v1",
+                "iss": "webcodex-ruoshui-host",
+                "identity": "ruoshui",
+                "provider": "ruoshui-feishu-read",
+                "tool": "commit_feishu_bitable_generic_write",
+                "preview_id": preview_id,
+                "preview_sha256": plan_sha256,
+                "project": project.canonical_id,
+                "runner": binding.client_id,
+                "iat": now,
+                "exp": now.saturating_add(120),
+                "nonce": uuid::Uuid::nil().to_string()
+            },
+            "sig": "A".repeat(86)
+        }),
+    );
+    validate_plugin_input_arguments(&binding.schema.input_schema, &probe).map_err(|_| {
+        GatewayError::local(
+            "ruoshui_host_receipt_schema_not_admitted",
+            "Exact Native Tool schema cannot transport the Server-signed Host approval receipt; no approval consumed or effect dispatched",
+        )
+    })
+}
+
 fn require_ruoshui_generic_write_host_receipt(
     runtime: &PluginGatewayRuntime,
     binding: &PluginBinding,
@@ -1224,6 +1305,10 @@ async fn call_plugin(
             )
         })?;
     }
+    // Require a matching Native Tool schema BEFORE the one-shot server-owned
+    // approval is consumed. A missing/malformed receipt field must never be
+    // discovered only after the Runner has begun dispatch.
+    ruoshui_preflight_generic_signed_receipt_schema(&observed, &arguments)?;
     if let Some(receipt) =
         require_ruoshui_generic_write_host_receipt(&runtime.plugin_gateway, &observed, &arguments)?
     {
@@ -2273,6 +2358,164 @@ mod tests {
         }
         let other = test_binding("unrelated-provider", "commit_feishu_bitable_generic_write");
         assert!(require_ruoshui_generic_write_host_receipt(&runtime, &other, &json!({})).is_ok());
+    }
+
+
+    fn ruoshui_generic_schema_test_binding() -> PluginBinding {
+        let mut binding = test_binding("ruoshui-feishu-read", "commit_feishu_bitable_generic_write");
+        binding.schema.project_bound = true;
+        binding.project = Some(BoundPluginProject {
+            canonical_id: "agent:runner:ruoshui-project-1".into(),
+            target: PluginProjectTarget {
+                project_id: "ruoshui-project-1".into(),
+                root_fingerprint: "sha256:exact-source-test-only".into(),
+            },
+        });
+        binding
+    }
+
+    fn ruoshui_generic_receipt_input_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "preview_id": {"type": "string", "minLength": 32, "maxLength": 32},
+                "approval_code": {"type": "string", "minLength": 8, "maxLength": 8},
+                "preview_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+                "host_approval_receipt": {
+                    "type": "object",
+                    "properties": {
+                        "claims": {
+                            "type": "object",
+                            "properties": {
+                                "v": {"type": "integer"},
+                                "aud": {"type": "string"},
+                                "iss": {"type": "string"},
+                                "identity": {"type": "string"},
+                                "provider": {"type": "string"},
+                                "tool": {"type": "string"},
+                                "preview_id": {"type": "string"},
+                                "preview_sha256": {"type": "string"},
+                                "project": {"type": "string"},
+                                "runner": {"type": "string"},
+                                "iat": {"type": "integer"},
+                                "exp": {"type": "integer"},
+                                "nonce": {"type": "string"}
+                            },
+                            "required": [
+                                "v", "aud", "iss", "identity", "provider", "tool",
+                                "preview_id", "preview_sha256", "project", "runner",
+                                "iat", "exp", "nonce"
+                            ],
+                            "additionalProperties": false
+                        },
+                        "sig": {"type": "string", "minLength": 86, "maxLength": 86}
+                    },
+                    "required": ["claims", "sig"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["preview_id", "approval_code", "preview_sha256"],
+            "additionalProperties": false
+        })
+    }
+
+    #[test]
+    fn ruoshui_generic_signed_receipt_preflight_denies_non_project_bound_tool() {
+        let mut binding = ruoshui_generic_schema_test_binding();
+        binding.schema.input_schema = ruoshui_generic_receipt_input_schema();
+        binding.schema.project_bound = false;
+        let args = json!({
+            "preview_id": "a".repeat(32),
+            "approval_code": "ABCDEFGH",
+            "preview_sha256": "b".repeat(64)
+        });
+        let error = ruoshui_preflight_generic_signed_receipt_schema(&binding, &args)
+            .expect_err("a non projectBound native tool must not carry Host approval");
+        assert_eq!(error.code, "ruoshui_generic_write_project_bound_schema_required");
+    }
+
+    #[test]
+    fn ruoshui_generic_signed_receipt_preflight_denies_missing_or_opaque_claims_schema() {
+        let mut binding = ruoshui_generic_schema_test_binding();
+        let args = json!({
+            "preview_id": "a".repeat(32),
+            "approval_code": "ABCDEFGH",
+            "preview_sha256": "b".repeat(64)
+        });
+        binding.schema.input_schema = json!({
+            "type": "object",
+            "properties": {
+                "preview_id": {"type": "string"},
+                "approval_code": {"type": "string"},
+                "preview_sha256": {"type": "string"}
+            },
+            "required": ["preview_id", "approval_code", "preview_sha256"],
+            "additionalProperties": false
+        });
+        let missing = ruoshui_preflight_generic_signed_receipt_schema(&binding, &args)
+            .expect_err("Runner must reject an undeclared extra Host receipt");
+        assert_eq!(missing.code, "ruoshui_host_receipt_schema_not_admitted");
+
+        let mut opaque = ruoshui_generic_receipt_input_schema();
+        opaque["properties"]["host_approval_receipt"]["properties"]["claims"] =
+            json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false});
+        binding.schema.input_schema = opaque;
+        let rejected = ruoshui_preflight_generic_signed_receipt_schema(&binding, &args)
+            .expect_err("empty claims object schema must reject signed Host claims");
+        assert_eq!(rejected.code, "ruoshui_host_receipt_schema_not_admitted");
+    }
+
+    #[test]
+    fn ruoshui_generic_signed_receipt_preflight_accepts_exact_native_claims_schema_only() {
+        let mut binding = ruoshui_generic_schema_test_binding();
+        binding.schema.input_schema = ruoshui_generic_receipt_input_schema();
+        let args = json!({
+            "preview_id": "a".repeat(32),
+            "approval_code": "ABCDEFGH",
+            "preview_sha256": "b".repeat(64)
+        });
+        ruoshui_preflight_generic_signed_receipt_schema(&binding, &args)
+            .expect("exact declared 13-field Host claim must survive Runner schema validation");
+
+        let mut spoof = args;
+        spoof["host_approval_receipt"] =
+            json!({"claims": {"identity": "ruoshui"}, "sig": "A".repeat(86)});
+        let rejected = ruoshui_preflight_generic_signed_receipt_schema(&binding, &spoof)
+            .expect_err("model must not supply self-attested signed receipt");
+        assert_eq!(rejected.code, "ruoshui_model_attestation_injection_denied");
+    }
+
+    #[test]
+    fn ruoshui_actual_server_signer_produces_verifiable_exact_owner_claims() {
+        use ring::signature::KeyPair as _;
+        let rand = ring::rand::SystemRandom::new();
+        let private = Ed25519KeyPair::generate_pkcs8(&rand)
+            .expect("test-only ephemeral Ed25519 key");
+        let parsed = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
+        let binding = ruoshui_generic_schema_test_binding();
+        let receipt = ruoshui_sign_receipt_with_key(
+            &binding,
+            &"a".repeat(32),
+            &"b".repeat(64),
+            1_000,
+            1_120,
+            private.as_ref(),
+        )
+        .expect("Rust Host must sign a bounded exact scope receipt");
+        let claims = &receipt["claims"];
+        assert_eq!(claims["aud"], "ruoshui-feishu-generic-owner-v1");
+        assert_eq!(claims["project"], "agent:runner:ruoshui-project-1");
+        assert_eq!(claims["runner"], "runner-a");
+        assert_eq!(claims["tool"], "commit_feishu_bitable_generic_write");
+        assert_eq!(claims["exp"], 1_120);
+        let proof = URL_SAFE_NO_PAD.decode(receipt["sig"].as_str().unwrap()).unwrap();
+        let canonical = serde_json::to_vec(claims).unwrap();
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ED25519,
+            parsed.public_key().as_ref(),
+        )
+        .verify(&canonical, &proof)
+        .expect("the real Host signature must verify over exactly the serialized claims");
     }
 
     #[test]
