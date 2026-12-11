@@ -1132,6 +1132,32 @@ fn ruoshui_preflight_generic_signed_receipt_schema(
     })
 }
 
+/// ChatGPT-native action-origin admission. Today the WebCodex MCP gateway
+/// authenticates a transport principal and a Plugin binding, but it has no
+/// independently validated original ChatGPT user-action approval in its
+/// trusted context. The legacy managed Console OAuth click does NOT count.
+/// Fail before consuming even a real Console one-shot approval or reaching
+/// any effectful Native Tool. Existing scoped Feishu tools and GET-only
+/// generic preparation/reconciliation are deliberately unaffected.
+///
+/// Replace this denial only after the original Host Owner can furnish and
+/// verify a real platform-trusted source/permission/runtime/action receipt.
+/// Never infer it from user-supplied tool JSON, projectBound, OAuth scopes,
+/// Window provenance markers or mutable environment flags.
+fn ruoshui_require_chatgpt_action_provenance(
+    binding: &PluginBinding,
+) -> Result<(), GatewayError> {
+    if binding.provider_id != "ruoshui-feishu-read"
+        || binding.tool_name != "commit_feishu_bitable_generic_write"
+    {
+        return Ok(());
+    }
+    Err(GatewayError::local(
+        "HOST_ACTION_PROVENANCE_UNAVAILABLE",
+        "Generic Bitable mutation has no independently verified ChatGPT user-action origin; WebCodex Console OAuth approval is not an alternative and no effect was dispatched",
+    ))
+}
+
 fn require_ruoshui_generic_write_host_receipt(
     runtime: &PluginGatewayRuntime,
     binding: &PluginBinding,
@@ -1309,6 +1335,10 @@ async fn call_plugin(
     // approval is consumed. A missing/malformed receipt field must never be
     // discovered only after the Runner has begun dispatch.
     ruoshui_preflight_generic_signed_receipt_schema(&observed, &arguments)?;
+    // Never turn a Console-only OAuth click into a ChatGPT-native user grant.
+    // If the platform does not expose a trusted exact-action provenance, deny
+    // BEFORE consuming any one-shot operator approval or dispatching effects.
+    ruoshui_require_chatgpt_action_provenance(&observed)?;
     if let Some(receipt) =
         require_ruoshui_generic_write_host_receipt(&runtime.plugin_gateway, &observed, &arguments)?
     {
@@ -2358,6 +2388,60 @@ mod tests {
         }
         let other = test_binding("unrelated-provider", "commit_feishu_bitable_generic_write");
         assert!(require_ruoshui_generic_write_host_receipt(&runtime, &other, &json!({})).is_ok());
+    }
+
+    #[test]
+    fn ruoshui_chatgpt_native_gate_denies_console_only_write_before_consuming_approval() {
+        let runtime = PluginGatewayRuntime::default();
+        let binding = ruoshui_generic_schema_test_binding();
+        let exact = ruoshui_generic_test_approval();
+        runtime
+            .record_ruoshui_operator_approval_at(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &exact,
+                1_000,
+            )
+            .expect("legacy Console compatibility fixture is recorded");
+
+        let err = ruoshui_require_chatgpt_action_provenance(&binding)
+            .expect_err("Console-only approval cannot represent ChatGPT user-turn proof");
+        assert_eq!(err.code, "HOST_ACTION_PROVENANCE_UNAVAILABLE");
+
+        // The new gate never consumes the legacy one-shot approval. Only an
+        // isolated unit test may consume this server-owned fixture directly;
+        // the production call_plugin path blocks BEFORE the legacy signer.
+        let stamp = runtime
+            .take_ruoshui_operator_approval(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &exact.preview_id,
+                &exact.approval_code,
+                &exact.preview_sha256,
+                1_001,
+            )
+            .expect("new deny guard left the one-shot approval unused");
+        assert!(stamp > 1_001);
+    }
+
+    #[test]
+    fn ruoshui_chatgpt_native_gate_preserves_existing_scoped_and_get_only_tools() {
+        for name in [
+            "read_feishu_base_records",
+            "prepare_feishu_bitable_scoped_record",
+            "commit_feishu_bitable_scoped_record",
+            "reconcile_feishu_bitable_scoped_record",
+            "prepare_feishu_bitable_generic_write",
+            "reconcile_feishu_bitable_generic_write",
+        ] {
+            let binding = test_binding("ruoshui-feishu-read", name);
+            assert!(
+                ruoshui_require_chatgpt_action_provenance(&binding).is_ok(),
+                "existing valid narrower-scope actions must be unaffected: {name}",
+            );
+        }
+        let other = test_binding("another-provider", "commit_feishu_bitable_generic_write");
+        assert!(ruoshui_require_chatgpt_action_provenance(&other).is_ok());
     }
 
     fn ruoshui_generic_schema_test_binding() -> PluginBinding {
