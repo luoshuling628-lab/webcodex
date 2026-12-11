@@ -2360,9 +2360,9 @@ mod tests {
         assert!(require_ruoshui_generic_write_host_receipt(&runtime, &other, &json!({})).is_ok());
     }
 
-
     fn ruoshui_generic_schema_test_binding() -> PluginBinding {
-        let mut binding = test_binding("ruoshui-feishu-read", "commit_feishu_bitable_generic_write");
+        let mut binding =
+            test_binding("ruoshui-feishu-read", "commit_feishu_bitable_generic_write");
         binding.schema.project_bound = true;
         binding.project = Some(BoundPluginProject {
             canonical_id: "agent:runner:ruoshui-project-1".into(),
@@ -2431,7 +2431,10 @@ mod tests {
         });
         let error = ruoshui_preflight_generic_signed_receipt_schema(&binding, &args)
             .expect_err("a non projectBound native tool must not carry Host approval");
-        assert_eq!(error.code, "ruoshui_generic_write_project_bound_schema_required");
+        assert_eq!(
+            error.code,
+            "ruoshui_generic_write_project_bound_schema_required"
+        );
     }
 
     #[test]
@@ -2457,8 +2460,7 @@ mod tests {
         assert_eq!(missing.code, "ruoshui_host_receipt_schema_not_admitted");
 
         let mut opaque = ruoshui_generic_receipt_input_schema();
-        opaque["properties"]["host_approval_receipt"]["properties"]["claims"] =
-            json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false});
+        opaque["properties"]["host_approval_receipt"]["properties"]["claims"] = json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false});
         binding.schema.input_schema = opaque;
         let rejected = ruoshui_preflight_generic_signed_receipt_schema(&binding, &args)
             .expect_err("empty claims object schema must reject signed Host claims");
@@ -2489,8 +2491,8 @@ mod tests {
     fn ruoshui_actual_server_signer_produces_verifiable_exact_owner_claims() {
         use ring::signature::KeyPair as _;
         let rand = ring::rand::SystemRandom::new();
-        let private = Ed25519KeyPair::generate_pkcs8(&rand)
-            .expect("test-only ephemeral Ed25519 key");
+        let private =
+            Ed25519KeyPair::generate_pkcs8(&rand).expect("test-only ephemeral Ed25519 key");
         let parsed = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
         let binding = ruoshui_generic_schema_test_binding();
         let receipt = ruoshui_sign_receipt_with_key(
@@ -2508,7 +2510,9 @@ mod tests {
         assert_eq!(claims["runner"], "runner-a");
         assert_eq!(claims["tool"], "commit_feishu_bitable_generic_write");
         assert_eq!(claims["exp"], 1_120);
-        let proof = URL_SAFE_NO_PAD.decode(receipt["sig"].as_str().unwrap()).unwrap();
+        let proof = URL_SAFE_NO_PAD
+            .decode(receipt["sig"].as_str().unwrap())
+            .unwrap();
         let canonical = serde_json::to_vec(claims).unwrap();
         ring::signature::UnparsedPublicKey::new(
             &ring::signature::ED25519,
