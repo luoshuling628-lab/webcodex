@@ -610,9 +610,9 @@ mod tests {
         intent
             .exact_authorized_instruction
             .push_str("exact topic output");
-        intent.exact_authorized_instruction.push_str(
-            "\nEXACT SIGNED PARENT TOPIC MODEL RUN ID: topic-thread-fixture"
-        );
+        intent
+            .exact_authorized_instruction
+            .push_str("\nEXACT SIGNED PARENT TOPIC MODEL RUN ID: topic-thread-fixture");
         wire.prompt_sha256 = digest(intent.exact_authorized_instruction.as_bytes());
         let event = correlate_host_owned_s03_stage(&intent, &wire).unwrap();
         assert_eq!(
@@ -629,9 +629,9 @@ mod tests {
         intent.topic_parent_receipt_ref = Some("real-parent-receipt-0001".into());
         intent.exact_topic_parent_output = Some("exact topic output".into());
         intent.signed_topic_parent_model_run_id = Some("verified-parent-model-run-0001".into());
-        intent.exact_authorized_instruction.push_str(
-            "\nexact topic output\nverified-parent-model-run-0001"
-        );
+        intent
+            .exact_authorized_instruction
+            .push_str("\nexact topic output\nverified-parent-model-run-0001");
         let output = format!(
             "{{\"source_sha256\":\"{}\",\"topic_thread_id\":\"unrelated-parent-model-run-0002\",\"options\":[{{\"mode\":\"A_DIRECT_SAME_TOPIC_MINIMAL_TITLE\",\"source_topic_retained\":true,\"proposed_title\":\"原题\"}},{{\"mode\":\"B_SAME_TOPIC_NEW_ANGLE\",\"source_topic_retained\":true,\"proposed_title\":\"同题新角度\"}}],\"s04\":\"HUMAN_SELECTION_PENDING\",\"saved\":false,\"host_auto_trigger_proven\":false}}",
             "b".repeat(64)
