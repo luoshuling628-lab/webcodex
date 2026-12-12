@@ -52,6 +52,75 @@ pub(super) fn request_client_capabilities(params: &Value) -> Option<&Value> {
         .and_then(|meta| meta.get("io.modelcontextprotocol/clientCapabilities"))
 }
 
+/// A client *advertisement* for OpenAI form MRTR, not a user-action receipt.
+///
+/// ChatGPT may send a 2026-07-28 stateless request without form support;
+/// older 2025-11-25 connections require a different explicit legacy flow.
+/// An OAuth principal, MCP transport or `inputResponses` alone MUST NOT be
+/// relabeled as independently verified user intent.
+pub(super) fn ruoshui_openai_form_mrtr_advertised(params: &Value) -> bool {
+    if request_protocol_version(params) != Some(MCP_STATELESS_PROTOCOL_VERSION) {
+        return false;
+    }
+    let Some(caps) = request_client_capabilities(params) else {
+        return false;
+    };
+    caps.pointer("/elicitation/form").is_some_and(Value::is_object)
+        && caps.pointer("/extensions/openai~1elicitation/form")
+            .is_some_and(Value::is_object)
+}
+
+/// Structural decoding only: client-supplied inputResponses are NOT trusted.
+///
+/// This helper never grants permission or releases any Host action. A real
+/// Host implementation must bind a cryptographically unguessable requestState
+/// to the authenticated caller, same resolved binding/preview/Runtime/target,
+/// exact one-time nonce, TTL, and currently granted user permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RuoshuiFormResponseShape {
+    Missing,
+    DeclinedOrCancelled,
+    AcceptedUnverified,
+    Invalid,
+}
+
+pub(super) fn ruoshui_form_response_shape(
+    params: &Value,
+    response_key: &str,
+) -> RuoshuiFormResponseShape {
+    let Some(responses) = params.get("inputResponses") else {
+        return RuoshuiFormResponseShape::Missing;
+    };
+    let Some(responses) = responses.as_object() else {
+        return RuoshuiFormResponseShape::Invalid;
+    };
+    if responses.len() != 1 || response_key.is_empty() {
+        return RuoshuiFormResponseShape::Invalid;
+    }
+    let Some(answer) = responses.get(response_key).and_then(Value::as_object) else {
+        return RuoshuiFormResponseShape::Invalid;
+    };
+    let state = params.get("requestState").and_then(Value::as_str);
+    if !state.is_some_and(|s| !s.is_empty() && s.len() <= 2048) {
+        return RuoshuiFormResponseShape::Invalid;
+    }
+    match answer.get("action").and_then(Value::as_str) {
+        Some("decline" | "cancel") if answer.len() == 1 => {
+            RuoshuiFormResponseShape::DeclinedOrCancelled
+        }
+        Some("accept") if answer.len() == 2
+            && answer.get("content").and_then(Value::as_object)
+                .is_some_and(|content| {
+                    content.len() == 1 && content.get("confirm") == Some(&Value::Bool(true))
+                }) =>
+        {
+            // This is only schema-valid client input. Nothing is authorized.
+            RuoshuiFormResponseShape::AcceptedUnverified
+        }
+        _ => RuoshuiFormResponseShape::Invalid,
+    }
+}
+
 pub(super) fn request_client_info_is_valid(params: &Value) -> bool {
     let Some(meta) = params.get("_meta").and_then(Value::as_object) else {
         return true;
