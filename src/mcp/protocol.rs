@@ -132,13 +132,12 @@ pub(super) fn ruoshui_form_response_shape(
 /// against an independently verified exact comment preview, current SEALED
 /// Runtime and authenticated principal. Never call this with model-created
 /// data or count it as independently verified user approval.
-pub(super) fn ruoshui_comment_form_input_required(
-    state: &str,
-    preview_id: &str,
-) -> Option<Value> {
+pub(super) fn ruoshui_comment_form_input_required(state: &str, preview_id: &str) -> Option<Value> {
     let lower_hex = |value: &str, len: usize| {
         value.len() == len
-            && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
     };
     if !lower_hex(state, 64) || !lower_hex(preview_id, 32) {
         return None;
