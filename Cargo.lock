@@ -5837,6 +5837,7 @@ dependencies = [
  "webcodex-persistent-shell",
  "webcodex-process",
  "webcodex-runner-config",
+ "webcodex-store",
  "webcodex-validation",
  "webcodex-workspace",
  "webpki-roots 1.0.7",

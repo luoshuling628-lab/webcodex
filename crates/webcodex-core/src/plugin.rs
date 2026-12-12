@@ -2114,3 +2114,93 @@ mod tests {
         .is_ok());
     }
 }
+
+#[cfg(test)]
+mod ruoshui_comment_private_transport_contract_tests {
+    use super::*;
+
+    fn request(preview_id: &str) -> PluginGatewayRequest {
+        PluginGatewayRequest::RuoshuiCommentPreviewRead {
+            provider_id: "ruoshui-feishu-read".into(),
+            provider_instance_id: "existing_runner_instance".into(),
+            project_target: PluginProjectTarget {
+                project_id: "ruoshui-existing-project".into(),
+                root_fingerprint: "source-bound-project-root".into(),
+            },
+            preview_id: preview_id.into(),
+        }
+    }
+
+    fn preview() -> RuoshuiCommentPrivatePreview {
+        let doc = "doxcnOriginalDocument20261212".to_string();
+        let comment = "第一行\n第二行完整正文".to_string();
+        let pid = "a".repeat(32);
+        let sha = format!("{:x}", Sha256::digest(comment.as_bytes()));
+        let mut scope = Sha256::new();
+        scope.update(b"ruoshui:feishu:docx-comment\0");
+        scope.update(doc.as_bytes());
+        scope.update(b"\0");
+        scope.update(sha.as_bytes());
+        scope.update(b"\0");
+        scope.update(pid.as_bytes());
+        RuoshuiCommentPrivatePreview {
+            state: "PREPARED_PREVIEW_HOST_READBACK_ONLY".into(),
+            preview_id: pid,
+            document_token: doc,
+            comment_text: comment,
+            comment_sha256: sha,
+            target_scope_sha256: format!("{:x}", scope.finalize()),
+            expires_at_unix: 1500,
+            identity_authority_verified: false,
+            runtime_tool_admitted: false,
+            approval_granted: false,
+            external_write_performed: false,
+        }
+    }
+
+    #[test]
+    fn only_original_provider_exact_project_and_preview_id_are_accepted() {
+        let good = request(&"a".repeat(32));
+        assert!(validate_request(&good).is_ok());
+        let mut other = good.clone();
+        if let PluginGatewayRequest::RuoshuiCommentPreviewRead { provider_id, .. } = &mut other {
+            *provider_id = "other-identity".into();
+        }
+        assert!(validate_request(&other).is_err());
+        assert!(validate_request(&request("../other-preview")).is_err());
+        assert!(validate_request(&request(&"A".repeat(32))).is_err());
+        other = good;
+        if let PluginGatewayRequest::RuoshuiCommentPreviewRead { project_target, .. } = &mut other {
+            project_target.root_fingerprint = "".into();
+        }
+        assert!(validate_request(&other).is_err());
+    }
+
+    #[test]
+    fn private_result_is_not_consent_and_must_match_exact_request() {
+        let p = preview();
+        assert!(validate_ruoshui_comment_private_preview(&p).is_ok());
+        let exact = request(&p.preview_id);
+        let ok = PluginGatewayResponse::success(
+            PluginGatewayResponsePayload::RuoshuiCommentPreview { preview: p.clone() }
+        );
+        assert!(validate_response_for_request(&exact, &ok).is_ok());
+        assert!(validate_response_for_request(&request(&"b".repeat(32)), &ok).is_err());
+        let mut corrupted = p.clone();
+        corrupted.comment_text.push_str("替换");
+        assert!(validate_ruoshui_comment_private_preview(&corrupted).is_err());
+        corrupted = p.clone();
+        corrupted.target_scope_sha256 = "0".repeat(64);
+        assert!(validate_ruoshui_comment_private_preview(&corrupted).is_err());
+        corrupted = p.clone();
+        corrupted.approval_granted = true;
+        assert!(validate_ruoshui_comment_private_preview(&corrupted).is_err());
+        corrupted = p.clone();
+        corrupted.runtime_tool_admitted = true;
+        assert!(validate_ruoshui_comment_private_preview(&corrupted).is_err());
+        let serialized = serde_json::to_value(p).unwrap();
+        for key in ["approval_code", "salt", "approval_hash", "host_action_receipt"] {
+            assert!(serialized.get(key).is_none());
+        }
+    }
+}

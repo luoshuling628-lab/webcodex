@@ -65,6 +65,8 @@ pub use window_collaboration::*;
 mod project_reference;
 mod schema;
 mod server_instance;
+mod ruoshui_comment_preview;
+pub use ruoshui_comment_preview::read_ruoshui_existing_comment_preview;
 mod window_activity;
 mod window_inventory;
 mod window_labels;
