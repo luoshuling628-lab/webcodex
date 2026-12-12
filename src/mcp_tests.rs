@@ -126,6 +126,43 @@ fn ruoshui_form_resume_is_only_unverified_client_input_not_authority() {
 }
 
 #[test]
+fn ruoshui_form_input_required_matches_2026_openai_schema_without_authority() {
+    let request_state = "a".repeat(64);
+    let preview_id = "b".repeat(32);
+    let spec = crate::mcp::protocol::ruoshui_comment_form_input_required(
+        &request_state, &preview_id,
+    ).expect("test-only verified-shape fixture");
+    assert_eq!(spec["resultType"], "input_required");
+    assert_eq!(spec["requestState"], request_state);
+    assert_eq!(spec["inputRequests"]["confirm_comment"]["method"], "elicitation/create");
+    assert_eq!(spec["inputRequests"]["confirm_comment"]["params"]["mode"], "form");
+    assert_eq!(
+        spec["inputRequests"]["confirm_comment"]["params"]["requestedSchema"],
+        json!({"type":"object","properties":{}})
+    );
+    let inner = &spec["inputRequests"]["confirm_comment"]["params"]["_meta"]
+        ["openai/elicitation"]["requestedSchema"];
+    assert_eq!(inner["type"], "object");
+    assert_eq!(inner["properties"]["confirm"]["type"], "boolean");
+    assert_eq!(inner["required"], json!(["confirm"]));
+    assert!(spec["inputRequests"]["confirm_comment"]["params"]["message"]
+        .as_str().unwrap().contains(&preview_id));
+    assert!(spec.get("runtime_admitted").is_none());
+    assert!(spec.get("host_action_verified").is_none());
+    assert!(spec.get("write_authorized").is_none());
+    assert!(
+        crate::mcp::protocol::ruoshui_comment_form_input_required(
+            "model-supplied-state", &preview_id,
+        ).is_none()
+    );
+    assert!(
+        crate::mcp::protocol::ruoshui_comment_form_input_required(
+            &request_state, "../other-identity",
+        ).is_none()
+    );
+}
+
+#[test]
 fn mcp_gateway_tool_call_params_do_not_retain_outer_meta() {
     for meta in [
         json!({"progressToken": "legacy-progress", "custom": {"private": true}}),
