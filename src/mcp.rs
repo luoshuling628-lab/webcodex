@@ -1564,9 +1564,14 @@ async fn handle_mcp_request_for_surface(
             // source/Runtime/user provenance. This preflight never does so.
             if request.params.get("name").and_then(Value::as_str)
                 == Some(crate::plugin_gateway::PLUGIN_TOOL_NAME)
-                && request.params.pointer("/arguments/action").and_then(Value::as_str)
+                && request
+                    .params
+                    .pointer("/arguments/action")
+                    .and_then(Value::as_str)
                     == Some("call")
-                && request.params.pointer("/arguments/binding")
+                && request
+                    .params
+                    .pointer("/arguments/binding")
                     .and_then(Value::as_str)
                     .is_some_and(|binding| {
                         crate::plugin_gateway::is_ruoshui_unadmitted_comment_commit_binding(
@@ -1576,9 +1581,14 @@ async fn handle_mcp_request_for_surface(
             {
                 // MRTR responses inside an ordinary model tool-argument object
                 // are never an authenticated client protocol continuation.
-                let supplied_argument_response = request.params
-                    .pointer("/arguments/arguments/inputResponses").is_some()
-                    || request.params.pointer("/arguments/arguments/requestState").is_some();
+                let supplied_argument_response = request
+                    .params
+                    .pointer("/arguments/arguments/inputResponses")
+                    .is_some()
+                    || request
+                        .params
+                        .pointer("/arguments/arguments/requestState")
+                        .is_some();
                 if supplied_argument_response {
                     return McpOutcome::BadRequest(rpc_error(
                         id, -32602,
@@ -1590,9 +1600,8 @@ async fn handle_mcp_request_for_surface(
                 {
                     if !stateless_2026
                         || !protocol::ruoshui_openai_form_mrtr_advertised(&request.params)
-                        || protocol::ruoshui_form_response_shape(
-                            &request.params, "confirm_comment",
-                        ) != protocol::RuoshuiFormResponseShape::AcceptedUnverified
+                        || protocol::ruoshui_form_response_shape(&request.params, "confirm_comment")
+                            != protocol::RuoshuiFormResponseShape::AcceptedUnverified
                     {
                         return McpOutcome::BadRequest(rpc_error(
                             id, -32602,
