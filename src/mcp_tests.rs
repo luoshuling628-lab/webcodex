@@ -28,14 +28,17 @@ fn ruoshui_openai_form_capability_negotiation_denies_legacy_or_partial_meta() {
     case["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"] = json!({});
     assert!(!protocol::ruoshui_openai_form_mrtr_advertised(&case));
     case = good.clone();
-    case["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["openai/elicitation"]["form"] = json!(true);
+    case["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+        ["openai/elicitation"]["form"] = json!(true);
     assert!(!protocol::ruoshui_openai_form_mrtr_advertised(&case));
     case = good.clone();
     case["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!("model_claim");
     assert!(!protocol::ruoshui_openai_form_mrtr_advertised(&case));
     case = json!({"arguments": good["_meta"].clone()});
-    assert!(!protocol::ruoshui_openai_form_mrtr_advertised(&case),
-        "model tool arguments cannot advertise negotiated client capabilities");
+    assert!(
+        !protocol::ruoshui_openai_form_mrtr_advertised(&case),
+        "model tool arguments cannot advertise negotiated client capabilities"
+    );
 }
 
 #[test]
@@ -47,52 +50,79 @@ fn ruoshui_form_resume_is_only_unverified_client_input_not_authority() {
             "confirm_comment": {"action":"accept", "content":{"confirm":true}}
         }
     });
-    assert_eq!(protocol::ruoshui_form_response_shape(&good, "confirm_comment"),
-               Shape::AcceptedUnverified);
+    assert_eq!(
+        protocol::ruoshui_form_response_shape(&good, "confirm_comment"),
+        Shape::AcceptedUnverified
+    );
     let mut case = good.clone();
     case.as_object_mut().unwrap().remove("requestState");
-    assert_eq!(protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
-               Shape::Invalid);
+    assert_eq!(
+        protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
     case = good.clone();
     case["requestState"] = json!("");
-    assert_eq!(protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
-               Shape::Invalid);
+    assert_eq!(
+        protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
     case = good.clone();
     case["requestState"] = json!("x".repeat(2049));
-    assert_eq!(protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
-               Shape::Invalid);
+    assert_eq!(
+        protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
     case = good.clone();
     case["inputResponses"]["other_tool"] = json!({"action":"accept", "content":{"confirm":true}});
-    assert_eq!(protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
-               Shape::Invalid);
+    assert_eq!(
+        protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
     case = good.clone();
     case["inputResponses"]["confirm_comment"]["content"]["confirm"] = json!(false);
-    assert_eq!(protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
-               Shape::Invalid);
+    assert_eq!(
+        protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
     case = good.clone();
     case["inputResponses"]["confirm_comment"]["content"]["extra"] = json!(true);
-    assert_eq!(protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
-               Shape::Invalid);
+    assert_eq!(
+        protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
     case = good.clone();
     case["inputResponses"]["confirm_comment"]["action"] = json!("decline");
-    case["inputResponses"]["confirm_comment"].as_object_mut().unwrap().remove("content");
-    assert_eq!(protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
-               Shape::DeclinedOrCancelled);
+    case["inputResponses"]["confirm_comment"]
+        .as_object_mut()
+        .unwrap()
+        .remove("content");
+    assert_eq!(
+        protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::DeclinedOrCancelled
+    );
     case["inputResponses"]["confirm_comment"]["action"] = json!("cancel");
-    assert_eq!(protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
-               Shape::DeclinedOrCancelled);
+    assert_eq!(
+        protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::DeclinedOrCancelled
+    );
     case = json!({});
-    assert_eq!(protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
-               Shape::Missing);
+    assert_eq!(
+        protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Missing
+    );
     case = good.clone();
     case["inputResponses"] = json!("not a protocol response");
-    assert_eq!(protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
-               Shape::Invalid);
+    assert_eq!(
+        protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
     // No model-supplied marker can elevate a parsed answer into Host permission.
     case = good.clone();
     case["arguments"] = json!({"origin_evidence_independently_verified": true});
-    assert_eq!(protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
-               Shape::AcceptedUnverified);
+    assert_eq!(
+        protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::AcceptedUnverified
+    );
 }
 
 #[test]
