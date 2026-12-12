@@ -60,6 +60,8 @@ pub(crate) struct PluginGatewayRuntime {
     // Server-only and volatile: a restart drops approvals rather than replaying
     // stale user decisions. The existing Owner persists effect/UNKNOWN receipts.
     ruoshui_operator_approvals: Mutex<HashMap<String, RuoshuiOperatorApproval>>,
+    // Volatile server-owned MRTR form state; never a Feishu write grant.
+    ruoshui_comment_form_states: Mutex<HashMap<String, RuoshuiCommentFormState>>,
 }
 
 const RUOSHUI_APPROVAL_TTL_SECONDS: u64 = 900;
@@ -76,6 +78,144 @@ struct RuoshuiOperatorApproval {
     plan_sha256: String,
     code_hash: [u8; 32],
     expires_at: u64,
+}
+
+// Source-only Host MRTR issuance/resume state. Do not translate a client
+// form 'accept' into the trusted original ChatGPT action provenance receipt.
+// All scope fields must originate from independently verified Host/Owner
+// readbacks, never from ordinary model arguments.
+const RUOSHUI_COMMENT_FORM_TTL_SECONDS: u64 = 180;
+const RUOSHUI_COMMENT_FORM_MAX_PENDING: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuoshuiCommentFormScope {
+    authenticated_user_id: String,
+    authenticated_oauth_client_id: String,
+    project: String,
+    binding_id: String,
+    runner_client_id: String,
+    preview_id: String,
+    original_comment_sha256: String,
+    sealed_runtime_id: String,
+    sealed_bundle_sha: String,
+    exact_39_source_sha: String,
+}
+
+impl RuoshuiCommentFormScope {
+    fn shape_valid(&self) -> bool {
+        let is_lower_hex = |value: &str, len: usize| -> bool {
+            value.len() == len
+                && value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        };
+        [
+            &self.authenticated_user_id,
+            &self.authenticated_oauth_client_id,
+            &self.project,
+            &self.runner_client_id,
+        ]
+        .iter()
+        .all(|value| !value.is_empty() && value.len() <= 256)
+            && self.binding_id.starts_with("wc_pbind_")
+            && self.binding_id.len() <= 96
+            && is_lower_hex(&self.preview_id, 32)
+            && is_lower_hex(&self.original_comment_sha256, 64)
+            && self.sealed_runtime_id.starts_with("RUNTIME-")
+            && self.sealed_runtime_id.len() == 20
+            && is_lower_hex(&self.sealed_bundle_sha, 40)
+            && is_lower_hex(&self.exact_39_source_sha, 40)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RuoshuiCommentFormState {
+    scope: RuoshuiCommentFormScope,
+    expires_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuoshuiCommentFormTransportOutcome {
+    /// Validly shaped client form answer only; NEVER an authorization.
+    AcceptedButNotAuthorized,
+    DeclinedOrCancelled,
+}
+
+impl PluginGatewayRuntime {
+    /// Mint the requestState only after the trusted Host independently
+    /// resolves exact project/Runner/binding, a read-back original comment
+    /// preview, and a current ACTIVE SEALED exact 39-source Runtime.
+    /// This source-only candidate has NO such live Host adapters yet.
+    fn issue_ruoshui_comment_form_state_at(
+        &self,
+        scope: &RuoshuiCommentFormScope,
+        now: u64,
+    ) -> Result<String, &'static str> {
+        if !scope.shape_valid() {
+            return Err("RUOSHUI_COMMENT_FORM_SCOPE_UNVERIFIED");
+        }
+        let mut pending = self
+            .ruoshui_comment_form_states
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        pending.retain(|_, item| item.expires_at > now);
+        if pending.len() >= RUOSHUI_COMMENT_FORM_MAX_PENDING
+            || pending.values().any(|item| {
+                item.scope.project == scope.project
+                    && item.scope.preview_id == scope.preview_id
+            })
+        {
+            return Err("RUOSHUI_COMMENT_FORM_DUPLICATE_OR_FULL");
+        }
+        let request_state = loop {
+            let token = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            if !pending.contains_key(&token) {
+                break token;
+            }
+        };
+        pending.insert(
+            request_state.clone(),
+            RuoshuiCommentFormState {
+                scope: scope.clone(),
+                expires_at: now.saturating_add(RUOSHUI_COMMENT_FORM_TTL_SECONDS),
+            },
+        );
+        Ok(request_state)
+    }
+
+    /// Atomically consume the one-time state even for a decline. A valid
+    /// `accept` remains an UNVERIFIED CLIENT RESPONSE: the original trusted
+    /// Host user-action signature, Runtime gate and Python Owner must still
+    /// independently prove authority before any Feishu write.
+    fn consume_ruoshui_comment_form_state_at(
+        &self,
+        request_state: &str,
+        scope: &RuoshuiCommentFormScope,
+        accepted: bool,
+        now: u64,
+    ) -> Result<RuoshuiCommentFormTransportOutcome, &'static str> {
+        let mut pending = self
+            .ruoshui_comment_form_states
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(record) = pending.get(request_state) else {
+            return Err("RUOSHUI_COMMENT_FORM_MISSING_OR_REPLAYED");
+        };
+        if record.expires_at <= now
+            || !scope.shape_valid()
+            || record.scope != *scope
+        {
+            return Err("RUOSHUI_COMMENT_FORM_EXPIRED_OR_SCOPE_CHANGED");
+        }
+        pending.remove(request_state);
+        Ok(if accepted {
+            RuoshuiCommentFormTransportOutcome::AcceptedButNotAuthorized
+        } else {
+            RuoshuiCommentFormTransportOutcome::DeclinedOrCancelled
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
