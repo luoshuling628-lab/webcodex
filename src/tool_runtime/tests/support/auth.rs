@@ -29,6 +29,7 @@ pub(in crate::tool_runtime::tests) fn auth_context(
         project_grant_id: None,
 
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     }
 }
 
@@ -58,6 +59,7 @@ pub(in crate::tool_runtime::tests) fn shared_key_auth_context(
         project_grant_id: None,
 
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     }
 }
 
@@ -79,6 +81,7 @@ pub(in crate::tool_runtime::tests) fn oauth_bridge_auth_context(
         project_grant_id: None,
 
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     }
 }
 
@@ -104,6 +107,7 @@ pub(in crate::tool_runtime::tests) fn managed_oauth_auth_context(
         project_grant_id: None,
 
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     }
 }
 
@@ -128,6 +132,7 @@ pub(in crate::tool_runtime::tests) fn open_auth_context() -> crate::auth::AuthCo
         project_grant_id: None,
 
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     }
 }
 

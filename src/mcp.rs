@@ -779,7 +779,51 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
                 .with_request_mcp_host_policy(policy_selection),
         )
     };
-    let auth = depot.obtain::<crate::auth::AuthContext>().ok().cloned();
+    let mut auth = depot.obtain::<crate::auth::AuthContext>().ok().cloned();
+    // Optional external platform action source. A Window marker, OAuth user,
+    // model argument and MCP form response do not satisfy this signature.
+    // An absent header preserves the existing protected-write denial.
+    if let Some(header) = req.headers().get("x-webcodex-chatgpt-user-action") {
+        let valid = header.to_str().ok().and_then(|raw| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            crate::auth::platform_user_action::verify_signed_request_header(
+                raw,
+                auth.as_ref(),
+                &request.method,
+                &request.params,
+                now,
+            )
+        });
+        if let (Some(subject), Some(verified)) = (auth.as_mut(), valid) {
+            subject.verified_platform_action = Some(verified);
+        } else {
+            let status = StatusCode::FORBIDDEN;
+            guard.parsed("signed_chatgpt_action_source_invalid");
+            guard.response_serialized(
+                status.as_u16(),
+                None,
+                Some(false),
+                None,
+                "signed_chatgpt_action_source_invalid",
+            );
+            res.status_code(status);
+            res.render(json_error(
+                status,
+                "Signed ChatGPT action source was not verified",
+            ));
+            guard.handler_returned(
+                status.as_u16(),
+                None,
+                Some(false),
+                None,
+                "signed_chatgpt_action_source_invalid",
+            );
+            return;
+        }
+    }
     let window = match crate::client_window::mcp_window(
         req,
         &request.params,
@@ -1558,6 +1602,61 @@ async fn handle_mcp_request_for_surface(
             .await;
         }
         "tools/call" => {
+            // Protocol-level negative gate for an actual SERVER-OBSERVED
+            // Feishu comment commit binding, never inferred from model args.
+            // Only the original Plugin gateway can independently authorize
+            // source/Runtime/user provenance. This preflight never does so.
+            if request.params.get("name").and_then(Value::as_str)
+                == Some(crate::plugin_gateway::PLUGIN_TOOL_NAME)
+                && request
+                    .params
+                    .pointer("/arguments/action")
+                    .and_then(Value::as_str)
+                    == Some("call")
+                && request
+                    .params
+                    .pointer("/arguments/binding")
+                    .and_then(Value::as_str)
+                    .is_some_and(|binding| {
+                        crate::plugin_gateway::is_ruoshui_unadmitted_comment_commit_binding(
+                            runtime, binding,
+                        )
+                    })
+            {
+                // MRTR responses inside an ordinary model tool-argument object
+                // are never an authenticated client protocol continuation.
+                let supplied_argument_response = request
+                    .params
+                    .pointer("/arguments/arguments/inputResponses")
+                    .is_some()
+                    || request
+                        .params
+                        .pointer("/arguments/arguments/requestState")
+                        .is_some();
+                if supplied_argument_response {
+                    return McpOutcome::BadRequest(rpc_error(
+                        id, -32602,
+                        "UNTRUSTED_FEISHU_COMMENT_FORM_RESUME: model arguments are not a client elicitation response",
+                    ));
+                }
+                if request.params.get("inputResponses").is_some()
+                    || request.params.get("requestState").is_some()
+                {
+                    if !stateless_2026
+                        || !protocol::ruoshui_openai_form_mrtr_advertised(&request.params)
+                        || protocol::ruoshui_form_response_shape(&request.params, "confirm_comment")
+                            != protocol::RuoshuiFormResponseShape::AcceptedUnverified
+                    {
+                        return McpOutcome::BadRequest(rpc_error(
+                            id, -32602,
+                            "UNTRUSTED_FEISHU_COMMENT_FORM_RESUME: unavailable, invalid, refused or unverified protocol continuation",
+                        ));
+                    }
+                    // A schema-valid accept is STILL UNVERIFIED. The original
+                    // Host action provenance gate remains mandatory and
+                    // currently rejects this write before any Feishu POST.
+                }
+            }
             return tools::handle_call(
                 runtime,
                 request.params,

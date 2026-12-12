@@ -7,6 +7,286 @@ use base64::engine::general_purpose;
 use sha2::{Digest, Sha256};
 
 #[test]
+fn ruoshui_openai_form_capability_negotiation_denies_legacy_or_partial_meta() {
+    let good = json!({
+        "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {
+                "elicitation": {"form": {}},
+                "extensions": {"openai/elicitation": {"form": {}}}
+            }
+        }
+    });
+    assert!(crate::mcp::protocol::ruoshui_openai_form_mrtr_advertised(
+        &good
+    ));
+    let mut case = good.clone();
+    case["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2025-11-25");
+    assert!(!crate::mcp::protocol::ruoshui_openai_form_mrtr_advertised(
+        &case
+    ));
+    case = good.clone();
+    case["_meta"]["io.modelcontextprotocol/clientCapabilities"]["elicitation"] = json!({});
+    assert!(!crate::mcp::protocol::ruoshui_openai_form_mrtr_advertised(
+        &case
+    ));
+    case = good.clone();
+    case["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"] = json!({});
+    assert!(!crate::mcp::protocol::ruoshui_openai_form_mrtr_advertised(
+        &case
+    ));
+    case = good.clone();
+    case["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+        ["openai/elicitation"]["form"] = json!(true);
+    assert!(!crate::mcp::protocol::ruoshui_openai_form_mrtr_advertised(
+        &case
+    ));
+    case = good.clone();
+    case["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!("model_claim");
+    assert!(!crate::mcp::protocol::ruoshui_openai_form_mrtr_advertised(
+        &case
+    ));
+    case = json!({"arguments": good["_meta"].clone()});
+    assert!(
+        !crate::mcp::protocol::ruoshui_openai_form_mrtr_advertised(&case),
+        "model tool arguments cannot advertise negotiated client capabilities"
+    );
+}
+
+#[test]
+fn ruoshui_form_resume_is_only_unverified_client_input_not_authority() {
+    use crate::mcp::protocol::RuoshuiFormResponseShape as Shape;
+    let good = json!({
+        "requestState": "opaque-server-state-from-real-host-required",
+        "inputResponses": {
+            "confirm_comment": {"action":"accept", "content":{"confirm":true}}
+        }
+    });
+    assert_eq!(
+        crate::mcp::protocol::ruoshui_form_response_shape(&good, "confirm_comment"),
+        Shape::AcceptedUnverified
+    );
+    let mut case = good.clone();
+    case.as_object_mut().unwrap().remove("requestState");
+    assert_eq!(
+        crate::mcp::protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
+    case = good.clone();
+    case["requestState"] = json!("");
+    assert_eq!(
+        crate::mcp::protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
+    case = good.clone();
+    case["requestState"] = json!("x".repeat(2049));
+    assert_eq!(
+        crate::mcp::protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
+    case = good.clone();
+    case["inputResponses"]["other_tool"] = json!({"action":"accept", "content":{"confirm":true}});
+    assert_eq!(
+        crate::mcp::protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
+    case = good.clone();
+    case["inputResponses"]["confirm_comment"]["content"]["confirm"] = json!(false);
+    assert_eq!(
+        crate::mcp::protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
+    case = good.clone();
+    case["inputResponses"]["confirm_comment"]["content"]["extra"] = json!(true);
+    assert_eq!(
+        crate::mcp::protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
+    case = good.clone();
+    case["inputResponses"]["confirm_comment"]["action"] = json!("decline");
+    case["inputResponses"]["confirm_comment"]
+        .as_object_mut()
+        .unwrap()
+        .remove("content");
+    assert_eq!(
+        crate::mcp::protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::DeclinedOrCancelled
+    );
+    case["inputResponses"]["confirm_comment"]["action"] = json!("cancel");
+    assert_eq!(
+        crate::mcp::protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::DeclinedOrCancelled
+    );
+    case = json!({});
+    assert_eq!(
+        crate::mcp::protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Missing
+    );
+    case = good.clone();
+    case["inputResponses"] = json!("not a protocol response");
+    assert_eq!(
+        crate::mcp::protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::Invalid
+    );
+    // No model-supplied marker can elevate a parsed answer into Host permission.
+    case = good.clone();
+    case["arguments"] = json!({"origin_evidence_independently_verified": true});
+    assert_eq!(
+        crate::mcp::protocol::ruoshui_form_response_shape(&case, "confirm_comment"),
+        Shape::AcceptedUnverified
+    );
+}
+
+#[test]
+fn ruoshui_comment_form_shows_exact_owner_stored_document_and_full_body_only() {
+    use sha2::{Digest, Sha256};
+    let request_state = "a".repeat(64);
+    let preview_id = "b".repeat(32);
+    let doc = "doxcnExactDocumentToken20261212";
+    let full_text = "第一行：完整评论\n第二行：包含准确的原文，不是模型摘要。";
+    let body_sha = format!("{:x}", Sha256::digest(full_text.as_bytes()));
+    let mut target = Sha256::new();
+    target.update(b"ruoshui:feishu:docx-comment\0");
+    target.update(doc.as_bytes());
+    target.update(b"\0");
+    target.update(body_sha.as_bytes());
+    target.update(b"\0");
+    target.update(preview_id.as_bytes());
+    let target_sha = format!("{:x}", target.finalize());
+    let readback = json!({
+        "state": "PREPARED_PREVIEW_HOST_READBACK_ONLY",
+        "preview_id": preview_id,
+        "document_token": doc,
+        "comment_text": full_text,
+        "comment_sha256": body_sha,
+        "target_scope_sha256": target_sha,
+        "expires_at_unix": 1200,
+        "identity_authority_verified": false,
+        "runtime_tool_admitted": false,
+        "approval_granted": false,
+        "external_write_performed": false
+    });
+    let build = |preview: &serde_json::Value, now| {
+        crate::mcp::protocol::ruoshui_comment_form_input_required(&request_state, preview, now)
+    };
+    let spec = build(&readback, 1000).expect("source-only readback shape");
+    assert_eq!(spec["resultType"], "input_required");
+    assert_eq!(spec["requestState"], request_state);
+    assert_eq!(
+        spec["inputRequests"]["confirm_comment"]["method"],
+        "elicitation/create"
+    );
+    assert_eq!(
+        spec["inputRequests"]["confirm_comment"]["params"]["mode"],
+        "form"
+    );
+    assert_eq!(
+        spec["inputRequests"]["confirm_comment"]["params"]["requestedSchema"],
+        json!({"type":"object","properties":{}})
+    );
+    let inner = &spec["inputRequests"]["confirm_comment"]["params"]["_meta"]["openai/elicitation"]
+        ["requestedSchema"];
+    assert_eq!(inner["type"], "object");
+    assert_eq!(inner["properties"]["confirm"]["type"], "boolean");
+    assert_eq!(inner["required"], json!(["confirm"]));
+    let message = spec["inputRequests"]["confirm_comment"]["params"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(message.contains(doc));
+    assert!(message.contains(full_text));
+    assert!(message.contains(&target_sha));
+    assert!(message.contains(&preview_id));
+    assert!(!message.contains("approval_code"));
+    for forbidden in [
+        "runtime_admitted",
+        "host_action_verified",
+        "write_authorized",
+    ] {
+        assert!(spec.get(forbidden).is_none());
+    }
+    let mut invalid = readback.clone();
+    invalid["comment_text"] = json!("模型替换的正文");
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "body hash must match original"
+    );
+    invalid = readback.clone();
+    invalid["comment_sha256"] = json!("0".repeat(64));
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "body hash may not be replaced"
+    );
+    invalid = readback.clone();
+    invalid["target_scope_sha256"] = json!("0".repeat(64));
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "target hash must match Owner formula"
+    );
+    invalid = readback.clone();
+    invalid["document_token"] = json!("doxcnOtherDocumentToken2026");
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "document substitution denied"
+    );
+    invalid = readback.clone();
+    invalid["preview_id"] = json!("c".repeat(32));
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "preview substitution denied"
+    );
+    invalid = readback.clone();
+    invalid["approval_code"] = json!("SECRET88");
+    assert!(build(&invalid, 1000).is_none(), "secret field forbidden");
+    invalid = readback.clone();
+    invalid["identity_authority_verified"] = json!(true);
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "owner cannot mint Host identity"
+    );
+    invalid = readback.clone();
+    invalid["runtime_tool_admitted"] = json!(true);
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "owner cannot admit runtime"
+    );
+    invalid = readback.clone();
+    invalid["approval_granted"] = json!(true);
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "owner cannot grant approval"
+    );
+    invalid = readback.clone();
+    invalid["external_write_performed"] = json!(true);
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "readback cannot report POST"
+    );
+    invalid = readback.clone();
+    invalid["state"] = json!("CONSUMED");
+    assert!(build(&invalid, 1000).is_none());
+    invalid = readback.clone();
+    invalid["comment_text"] = json!("x".repeat(3001));
+    assert!(build(&invalid, 1000).is_none());
+    invalid = readback.clone();
+    invalid["comment_text"] = json!("a\u{0000}b");
+    assert!(build(&invalid, 1000).is_none());
+    assert!(
+        build(&readback, 1200).is_none(),
+        "expires at exact deadline"
+    );
+    assert!(
+        build(&readback, 0).is_none(),
+        "unbounded future expiry invalid"
+    );
+    assert!(crate::mcp::protocol::ruoshui_comment_form_input_required(
+        "model-supplied-state",
+        &readback,
+        1000,
+    )
+    .is_none());
+}
+
+#[test]
 fn mcp_gateway_tool_call_params_do_not_retain_outer_meta() {
     for meta in [
         json!({"progressToken": "legacy-progress", "custom": {"private": true}}),

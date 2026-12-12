@@ -182,6 +182,7 @@ normal = [
     "webcodex-persistent-shell",
     "webcodex-process",
     "webcodex-runner-config",
+    "webcodex-store",
     "webcodex-validation",
     "webcodex-workspace",
 ]

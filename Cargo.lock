@@ -5542,6 +5542,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64",
+ "ring",
  "chrono",
  "futures-util",
  "libc",
@@ -5836,6 +5837,7 @@ dependencies = [
  "webcodex-persistent-shell",
  "webcodex-process",
  "webcodex-runner-config",
+ "webcodex-store",
  "webcodex-validation",
  "webcodex-workspace",
  "webpki-roots 1.0.7",

@@ -16,6 +16,7 @@ agent-client-protocol-schema = { version = "1.7.0", default-features = false }
 webcodex-browser = { path = "../webcodex-browser" }
 webcodex-computer = { path = "../webcodex-computer" }
 webcodex-runner-config = { path = "../webcodex-runner-config" }
+webcodex-store = { path = "../webcodex-store" }
 webcodex-core = { path = "../webcodex-core" }
 webcodex-environment = { path = "../webcodex-environment" }
 webcodex-lsp = { path = "../webcodex-lsp" }

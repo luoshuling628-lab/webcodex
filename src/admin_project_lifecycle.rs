@@ -1122,6 +1122,7 @@ mod tests {
             project_grant_id: None,
 
             project_root_scopes: Vec::new(),
+            verified_platform_action: None,
         }
     }
 

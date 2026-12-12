@@ -46,6 +46,13 @@ pub enum PluginGatewayRequest {
     ProjectCatalog {
         project_id: String,
     },
+    /// Server-to-Runner internal only; never a model-facing Native tool.
+    RuoshuiCommentPreviewRead {
+        provider_id: String,
+        provider_instance_id: String,
+        project_target: PluginProjectTarget,
+        preview_id: String,
+    },
     ProvidersList,
     ToolsList {
         provider_id: String,
@@ -79,6 +86,11 @@ impl PluginGatewayRequest {
                 provider_instance_id,
             }
             | Self::ToolsCall {
+                provider_id,
+                provider_instance_id,
+                ..
+            }
+            | Self::RuoshuiCommentPreviewRead {
                 provider_id,
                 provider_instance_id,
                 ..
@@ -192,6 +204,23 @@ impl PluginCatalog {
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum PluginContent {
     Text { text: String },
+}
+
+/// Source-only readback from the existing Owner ledger; NEVER user consent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuoshuiCommentPrivatePreview {
+    pub state: String,
+    pub preview_id: String,
+    pub document_token: String,
+    pub comment_text: String,
+    pub comment_sha256: String,
+    pub target_scope_sha256: String,
+    pub expires_at_unix: u64,
+    pub identity_authority_verified: bool,
+    pub runtime_tool_admitted: bool,
+    pub approval_granted: bool,
+    pub external_write_performed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -374,6 +403,10 @@ pub enum PluginGatewayResponsePayload {
     ToolResult {
         result: PluginToolResult,
     },
+    /// Private readback payload; no approval code, salt or write receipt.
+    RuoshuiCommentPreview {
+        preview: RuoshuiCommentPrivatePreview,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -481,6 +514,33 @@ pub fn validate_request(request: &PluginGatewayRequest) -> Result<(), String> {
             } else {
                 Ok(())
             }
+        }
+        PluginGatewayRequest::RuoshuiCommentPreviewRead {
+            provider_id,
+            provider_instance_id,
+            project_target,
+            preview_id,
+        } => {
+            validate_provider_id(provider_id)?;
+            validate_provider_instance_id(provider_instance_id)?;
+            if provider_id != "ruoshui-feishu-read"
+                || project_target.project_id.is_empty()
+                || project_target.project_id.len() > 512
+                || project_target.project_id.chars().any(char::is_control)
+                || project_target.root_fingerprint.is_empty()
+                || project_target.root_fingerprint.len() > 512
+                || project_target
+                    .root_fingerprint
+                    .chars()
+                    .any(char::is_control)
+                || preview_id.len() != 32
+                || !preview_id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err("private preview request scope invalid".to_string());
+            }
+            Ok(())
         }
         PluginGatewayRequest::ToolsList {
             provider_id,
@@ -1276,7 +1336,54 @@ pub fn validate_response(response: &PluginGatewayResponse) -> Result<(), String>
             }
             PluginGatewayResponsePayload::Tools { tools } => validate_tools(tools)?,
             PluginGatewayResponsePayload::ToolResult { result } => validate_tool_result(result)?,
+            PluginGatewayResponsePayload::RuoshuiCommentPreview { preview } => {
+                validate_ruoshui_comment_private_preview(preview)?;
+            }
         }
+    }
+    Ok(())
+}
+
+pub fn validate_ruoshui_comment_private_preview(
+    p: &RuoshuiCommentPrivatePreview,
+) -> Result<(), String> {
+    let hex = |s: &str, size: usize| {
+        s.len() == size
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if p.state != "PREPARED_PREVIEW_HOST_READBACK_ONLY"
+        || !hex(&p.preview_id, 32)
+        || !(8..=128).contains(&p.document_token.len())
+        || !p
+            .document_token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || p.comment_text.is_empty()
+        || p.comment_text.chars().count() > 3000
+        || p.comment_text.trim().is_empty()
+        || p.comment_text
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+        || !hex(&p.comment_sha256, 64)
+        || !hex(&p.target_scope_sha256, 64)
+        || p.identity_authority_verified
+        || p.runtime_tool_admitted
+        || p.approval_granted
+        || p.external_write_performed
+    {
+        return Err("untrusted or malformed private preview".to_string());
+    }
+    let body_sha = format!("{:x}", Sha256::digest(p.comment_text.as_bytes()));
+    let mut target = Sha256::new();
+    target.update(b"ruoshui:feishu:docx-comment\0");
+    target.update(p.document_token.as_bytes());
+    target.update(b"\0");
+    target.update(body_sha.as_bytes());
+    target.update(b"\0");
+    target.update(p.preview_id.as_bytes());
+    if p.comment_sha256 != body_sha || p.target_scope_sha256 != format!("{:x}", target.finalize()) {
+        return Err("private preview checksum mismatch".to_string());
     }
     Ok(())
 }
@@ -1315,6 +1422,10 @@ pub fn validate_response_for_request(
             PluginGatewayRequest::ToolsCall { .. },
             Some(PluginGatewayResponsePayload::ToolResult { .. }),
         ) => {}
+        (
+            PluginGatewayRequest::RuoshuiCommentPreviewRead { preview_id, .. },
+            Some(PluginGatewayResponsePayload::RuoshuiCommentPreview { preview }),
+        ) if &preview.preview_id == preview_id => {}
         _ => {
             return Err("Plugin gateway response kind does not match request operation".to_string())
         }
@@ -2011,5 +2122,101 @@ mod tests {
             field: Some("inputSchema".to_string()),
         })
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod ruoshui_comment_private_transport_contract_tests {
+    use super::*;
+
+    fn request(preview_id: &str) -> PluginGatewayRequest {
+        PluginGatewayRequest::RuoshuiCommentPreviewRead {
+            provider_id: "ruoshui-feishu-read".into(),
+            provider_instance_id: "existing_runner_instance".into(),
+            project_target: PluginProjectTarget {
+                project_id: "ruoshui-existing-project".into(),
+                root_fingerprint: "source-bound-project-root".into(),
+            },
+            preview_id: preview_id.into(),
+        }
+    }
+
+    fn preview() -> RuoshuiCommentPrivatePreview {
+        let doc = "doxcnOriginalDocument20261212".to_string();
+        let comment = "第一行\n第二行完整正文".to_string();
+        let pid = "a".repeat(32);
+        let sha = format!("{:x}", Sha256::digest(comment.as_bytes()));
+        let mut scope = Sha256::new();
+        scope.update(b"ruoshui:feishu:docx-comment\0");
+        scope.update(doc.as_bytes());
+        scope.update(b"\0");
+        scope.update(sha.as_bytes());
+        scope.update(b"\0");
+        scope.update(pid.as_bytes());
+        RuoshuiCommentPrivatePreview {
+            state: "PREPARED_PREVIEW_HOST_READBACK_ONLY".into(),
+            preview_id: pid,
+            document_token: doc,
+            comment_text: comment,
+            comment_sha256: sha,
+            target_scope_sha256: format!("{:x}", scope.finalize()),
+            expires_at_unix: 1500,
+            identity_authority_verified: false,
+            runtime_tool_admitted: false,
+            approval_granted: false,
+            external_write_performed: false,
+        }
+    }
+
+    #[test]
+    fn only_original_provider_exact_project_and_preview_id_are_accepted() {
+        let good = request(&"a".repeat(32));
+        assert!(validate_request(&good).is_ok());
+        let mut other = good.clone();
+        if let PluginGatewayRequest::RuoshuiCommentPreviewRead { provider_id, .. } = &mut other {
+            *provider_id = "other-identity".into();
+        }
+        assert!(validate_request(&other).is_err());
+        assert!(validate_request(&request("../other-preview")).is_err());
+        assert!(validate_request(&request(&"A".repeat(32))).is_err());
+        other = good;
+        if let PluginGatewayRequest::RuoshuiCommentPreviewRead { project_target, .. } = &mut other {
+            project_target.root_fingerprint = "".into();
+        }
+        assert!(validate_request(&other).is_err());
+    }
+
+    #[test]
+    fn private_result_is_not_consent_and_must_match_exact_request() {
+        let p = preview();
+        assert!(validate_ruoshui_comment_private_preview(&p).is_ok());
+        let exact = request(&p.preview_id);
+        let ok =
+            PluginGatewayResponse::success(PluginGatewayResponsePayload::RuoshuiCommentPreview {
+                preview: p.clone(),
+            });
+        assert!(validate_response_for_request(&exact, &ok).is_ok());
+        assert!(validate_response_for_request(&request(&"b".repeat(32)), &ok).is_err());
+        let mut corrupted = p.clone();
+        corrupted.comment_text.push_str("替换");
+        assert!(validate_ruoshui_comment_private_preview(&corrupted).is_err());
+        corrupted = p.clone();
+        corrupted.target_scope_sha256 = "0".repeat(64);
+        assert!(validate_ruoshui_comment_private_preview(&corrupted).is_err());
+        corrupted = p.clone();
+        corrupted.approval_granted = true;
+        assert!(validate_ruoshui_comment_private_preview(&corrupted).is_err());
+        corrupted = p.clone();
+        corrupted.runtime_tool_admitted = true;
+        assert!(validate_ruoshui_comment_private_preview(&corrupted).is_err());
+        let serialized = serde_json::to_value(p).unwrap();
+        for key in [
+            "approval_code",
+            "salt",
+            "approval_hash",
+            "host_action_receipt",
+        ] {
+            assert!(serialized.get(key).is_none());
+        }
     }
 }

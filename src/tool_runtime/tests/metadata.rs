@@ -137,6 +137,7 @@ fn shared_key_auth(hash: &str) -> crate::auth::AuthContext {
         shared_key_hash: Some(hash.to_string()),
         project_grant_id: None,
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     }
 }
 
@@ -160,6 +161,7 @@ fn open_auth() -> crate::auth::AuthContext {
         shared_key_hash: None,
         project_grant_id: None,
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     }
 }
 
@@ -177,6 +179,7 @@ fn bootstrap_auth() -> crate::auth::AuthContext {
         shared_key_hash: None,
         project_grant_id: None,
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     }
 }
 

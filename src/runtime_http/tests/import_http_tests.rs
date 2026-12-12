@@ -529,6 +529,7 @@ async fn runtime_conversation_import_host_ref_saves_pptx_through_artifact_path_b
         project_grant_id: None,
 
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     };
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
@@ -611,6 +612,7 @@ async fn runtime_conversation_import_rejects_untrusted_api_transport() {
         project_grant_id: None,
 
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     };
     let call = ToolCall::from_tool_name(
         "import_host_files",

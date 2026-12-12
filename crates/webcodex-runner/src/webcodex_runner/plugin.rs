@@ -559,6 +559,54 @@ impl PluginManager {
                     Err(error) => provider_failure_response(error),
                 }
             }
+            PluginGatewayRequest::RuoshuiCommentPreviewRead {
+                provider_id,
+                provider_instance_id,
+                project_target,
+                preview_id,
+            } => {
+                let Some(provider) = self.resolve_provider(&provider_id, &provider_instance_id)
+                else {
+                    return stale_provider();
+                };
+                let Some(catalog) = provider.catalog.get() else {
+                    return gateway_error(
+                        PluginDispatchState::NotStarted,
+                        "ruoshui_comment_catalog_missing",
+                        "Private preview readback requires an existing frozen provider catalog",
+                    );
+                };
+                // Same original Native provider; all four comment tools must
+                // be Project-bound and the catalog must have exactly 39 tools.
+                // Source/SEALED Runtime admission remains a separate Host gate.
+                if catalog.tools().len() != 39
+                    || ![
+                        "prepare_feishu_doc_comment",
+                        "commit_feishu_doc_comment",
+                        "read_feishu_doc_comments",
+                        "reconcile_feishu_doc_comment",
+                    ]
+                    .iter()
+                    .all(|name| catalog.tool(name).is_some_and(|tool| tool.project_bound))
+                    || !provider.matches_project_target(Some(&project_target), project_registry_dir)
+                {
+                    return gateway_error(
+                        PluginDispatchState::NotStarted,
+                        "ruoshui_comment_project_or_catalog_unverified",
+                        "Private preview requires the existing exact Project-bound 39 candidate",
+                    );
+                }
+                match webcodex_store::read_ruoshui_existing_comment_preview(&preview_id) {
+                    Ok(preview) => PluginGatewayResponse::success(
+                        PluginGatewayResponsePayload::RuoshuiCommentPreview { preview },
+                    ),
+                    Err(code) => gateway_error(
+                        PluginDispatchState::NotStarted,
+                        code,
+                        "Private prepared preview cannot be safely read",
+                    ),
+                }
+            }
             PluginGatewayRequest::ToolsCall {
                 provider_id,
                 provider_instance_id,

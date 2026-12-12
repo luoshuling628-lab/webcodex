@@ -17,6 +17,51 @@ const transcript = { available: true, can_send: true, messages: [
 ], truncated: false };
 
 describe("Window collaboration", () => {
+
+  it("submits Ruoshui approval only on an explicit click, with no secret in the transcript", async () => {
+    const posts: { path: string; payload: any }[] = [];
+    const post = vi.fn(async (path: string, payload: any) => {
+      if (path === "window-collaboration") return { ok: true, status: 200, data: transcript };
+      posts.push({ path, payload });
+      return { ok: true, status: 200, data: { message_id: "wc_msg_operator_approval" } };
+    });
+    const client = { post } as unknown as RuntimeV2Client;
+    const view = render(<WindowCollaboration client={client} windowKey="exact-window" selectedSessionId="wc_sess_ruoshui" language="en" onUnauthorized={vi.fn()} />);
+    await screen.findByText("Review done");
+    fireEvent.click(screen.getByText(/若水飞书：单次写入确认/));
+    fireEvent.change(screen.getByLabelText("Ruoshui preview ID"), { target: { value: "a".repeat(32) } });
+    fireEvent.change(screen.getByLabelText("Ruoshui approval code"), { target: { value: "ABCDEFGH" } });
+    fireEvent.change(screen.getByLabelText("Ruoshui plan SHA-256"), { target: { value: "b".repeat(64) } });
+    // Editing the inputs never issues an approval or Feishu write by itself.
+    expect(posts).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "仅批准该精确写入计划" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].path).toBe("window-collaboration-post");
+    expect(posts[0].payload).toEqual(expect.objectContaining({
+      client_window_key: "exact-window", context_session_id: "wc_sess_ruoshui",
+      kind: "decision", priority: "high", requires_ack: true,
+      message: "Ruoshui Bitable exact plan approval (details withheld)",
+      ruoshui_bitable_approval: {
+        preview_id: "a".repeat(32),
+        approval_code: "ABCDEFGH",
+        preview_sha256: "b".repeat(64),
+      },
+    }));
+    expect(posts[0].payload.message).not.toContain("ABCDEFGH");
+    expect(await screen.findByText(/Host 已登记一次性批准/)).toBeTruthy();
+    expect((screen.getByLabelText("Ruoshui approval code") as HTMLInputElement).value).toBe("");
+    view.unmount();
+  });
+
+  it("does not offer a Host approval action without an authorized Session context", async () => {
+    const post = vi.fn(async () => ({ ok: true, status: 200, data: transcript }));
+    const view = render(<WindowCollaboration client={{ post } as unknown as RuntimeV2Client} windowKey="exact-window" selectedSessionId="" language="en" onUnauthorized={vi.fn()} />);
+    await screen.findByText("Review done");
+    expect(screen.queryByText(/若水飞书：单次写入确认/)).toBeNull();
+    view.unmount();
+  });
+
+
   it("polls only while visible and coalesces refresh events on return", async () => {
     vi.useFakeTimers();
     let visibility: DocumentVisibilityState = "visible";
