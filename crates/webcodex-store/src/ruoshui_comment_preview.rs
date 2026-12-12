@@ -32,7 +32,9 @@ fn read_prepared_preview_at(
     now: u64,
 ) -> Result<RuoshuiCommentPrivatePreview, &'static str> {
     if preview_id.len() != 32
-        || !preview_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !preview_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return Err("ruoshui_comment_preview_id_invalid");
     }
@@ -53,11 +55,19 @@ fn read_prepared_preview_at(
     )
     .map_err(|_| "ruoshui_comment_ledger_unavailable")?;
     let mut query = db
-        .prepare("SELECT document,content,body_sha,state,expires FROM comment_previews WHERE pid=?1")
+        .prepare(
+            "SELECT document,content,body_sha,state,expires FROM comment_previews WHERE pid=?1",
+        )
         .map_err(|_| "ruoshui_comment_ledger_unavailable")?;
     let row: Option<(String, String, String, String, i64)> = query
         .query_row([preview_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
         })
         .optional()
         .map_err(|_| "ruoshui_comment_ledger_unavailable")?;
@@ -72,7 +82,10 @@ fn read_prepared_preview_at(
         return Err("ruoshui_comment_preview_expired_or_consumed");
     }
 
-    let checksum = format!("{:x}", Sha256::digest(format!("{document}\0{content}").as_bytes()));
+    let checksum = format!(
+        "{:x}",
+        Sha256::digest(format!("{document}\0{content}").as_bytes())
+    );
     if checksum != recorded_sha {
         return Err("ruoshui_comment_preview_tampered");
     }
@@ -113,7 +126,10 @@ mod tests {
         let pid = "a".repeat(32);
         let doc = "doxcnExistingDocument12345";
         let content = "第一行\n第二行完整正文";
-        let checksum = format!("{:x}", Sha256::digest(format!("{doc}\0{content}").as_bytes()));
+        let checksum = format!(
+            "{:x}",
+            Sha256::digest(format!("{doc}\0{content}").as_bytes())
+        );
         {
             let db = Connection::open(&ledger).unwrap();
             db.execute_batch(
@@ -122,7 +138,8 @@ mod tests {
             db.execute(
                 "INSERT INTO comment_previews VALUES (?1,?2,?3,?4,'PREPARED',1500)",
                 (&pid, doc, content, &checksum),
-            ).unwrap();
+            )
+            .unwrap();
         }
         let p = read_prepared_preview_at(&pid, &ledger, 1000).unwrap();
         assert_eq!(p.document_token, doc);
@@ -132,13 +149,22 @@ mod tests {
         assert!(!p.approval_granted);
         assert!(!p.external_write_performed);
         let value = serde_json::to_value(p).unwrap();
-        for name in ["approval_code", "salt", "approval_hash", "host_action_receipt"] {
+        for name in [
+            "approval_code",
+            "salt",
+            "approval_hash",
+            "host_action_receipt",
+        ] {
             assert!(value.get(name).is_none());
         }
         assert!(read_prepared_preview_at(&pid, &ledger, 1500).is_err());
         {
             let db = Connection::open(&ledger).unwrap();
-            db.execute("UPDATE comment_previews SET content='tampered' WHERE pid=?1", [&pid]).unwrap();
+            db.execute(
+                "UPDATE comment_previews SET content='tampered' WHERE pid=?1",
+                [&pid],
+            )
+            .unwrap();
         }
         assert_eq!(
             read_prepared_preview_at(&pid, &ledger, 1000).err(),

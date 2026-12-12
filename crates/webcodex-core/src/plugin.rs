@@ -529,9 +529,14 @@ pub fn validate_request(request: &PluginGatewayRequest) -> Result<(), String> {
                 || project_target.project_id.chars().any(char::is_control)
                 || project_target.root_fingerprint.is_empty()
                 || project_target.root_fingerprint.len() > 512
-                || project_target.root_fingerprint.chars().any(char::is_control)
+                || project_target
+                    .root_fingerprint
+                    .chars()
+                    .any(char::is_control)
                 || preview_id.len() != 32
-                || !preview_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || !preview_id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             {
                 return Err("private preview request scope invalid".to_string());
             }
@@ -1343,16 +1348,23 @@ pub fn validate_ruoshui_comment_private_preview(
     p: &RuoshuiCommentPrivatePreview,
 ) -> Result<(), String> {
     let hex = |s: &str, size: usize| {
-        s.len() == size && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        s.len() == size
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     };
     if p.state != "PREPARED_PREVIEW_HOST_READBACK_ONLY"
         || !hex(&p.preview_id, 32)
         || !(8..=128).contains(&p.document_token.len())
-        || !p.document_token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || !p
+            .document_token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         || p.comment_text.is_empty()
         || p.comment_text.chars().count() > 3000
         || p.comment_text.trim().is_empty()
-        || p.comment_text.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+        || p.comment_text
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
         || !hex(&p.comment_sha256, 64)
         || !hex(&p.target_scope_sha256, 64)
         || p.identity_authority_verified
@@ -1370,9 +1382,7 @@ pub fn validate_ruoshui_comment_private_preview(
     target.update(body_sha.as_bytes());
     target.update(b"\0");
     target.update(p.preview_id.as_bytes());
-    if p.comment_sha256 != body_sha
-        || p.target_scope_sha256 != format!("{:x}", target.finalize())
-    {
+    if p.comment_sha256 != body_sha || p.target_scope_sha256 != format!("{:x}", target.finalize()) {
         return Err("private preview checksum mismatch".to_string());
     }
     Ok(())
@@ -2181,9 +2191,10 @@ mod ruoshui_comment_private_transport_contract_tests {
         let p = preview();
         assert!(validate_ruoshui_comment_private_preview(&p).is_ok());
         let exact = request(&p.preview_id);
-        let ok = PluginGatewayResponse::success(
-            PluginGatewayResponsePayload::RuoshuiCommentPreview { preview: p.clone() }
-        );
+        let ok =
+            PluginGatewayResponse::success(PluginGatewayResponsePayload::RuoshuiCommentPreview {
+                preview: p.clone(),
+            });
         assert!(validate_response_for_request(&exact, &ok).is_ok());
         assert!(validate_response_for_request(&request(&"b".repeat(32)), &ok).is_err());
         let mut corrupted = p.clone();
@@ -2199,7 +2210,12 @@ mod ruoshui_comment_private_transport_contract_tests {
         corrupted.runtime_tool_admitted = true;
         assert!(validate_ruoshui_comment_private_preview(&corrupted).is_err());
         let serialized = serde_json::to_value(p).unwrap();
-        for key in ["approval_code", "salt", "approval_hash", "host_action_receipt"] {
+        for key in [
+            "approval_code",
+            "salt",
+            "approval_hash",
+            "host_action_receipt",
+        ] {
             assert!(serialized.get(key).is_none());
         }
     }
