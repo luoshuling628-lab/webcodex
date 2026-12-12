@@ -27,6 +27,9 @@ pub(crate) struct HostOwnedS03StageIntent {
     pub(crate) exact_authorized_instruction: String,
     pub(crate) topic_parent_receipt_ref: Option<String>,
     pub(crate) exact_topic_parent_output: Option<String>,
+    /// Must originate from the verified signed Topic claim's model_run_id.
+    /// Not a model-authored thread string or a caller-supplied reference.
+    pub(crate) signed_topic_parent_model_run_id: Option<String>,
 }
 
 /// One bounded page returned by the existing authenticated Runner Skill Read
@@ -350,6 +353,34 @@ pub(crate) fn correlate_host_owned_s03_stage(
         }
     }
     validate_s03_model_output_contract(intent.stage, &intent.source_sha256, text)?;
+    // The child's model-authored topic_thread_id must identify the *same*
+    // signed parent Topic model run read and validated by the Server. A
+    // plausible nonempty string must never cross this trust boundary.
+    match intent.stage {
+        HostModelEventKind::S03TopicExecution => {
+            if intent.signed_topic_parent_model_run_id.is_some() {
+                return Err("S03_HOST_TOPIC_PARENT_FORBIDDEN");
+            }
+        }
+        HostModelEventKind::S03OpportunityExecution => {
+            let expected = intent
+                .signed_topic_parent_model_run_id
+                .as_deref()
+                .filter(|value| value.len() >= 16)
+                .ok_or("S03_HOST_SIGNED_TOPIC_PARENT_RUN_ID_MISSING")?;
+            if !intent.exact_authorized_instruction.contains(expected) {
+                return Err("S03_HOST_SIGNED_TOPIC_PARENT_RUN_ID_NOT_IN_PROMPT");
+            }
+            let reported = serde_json::from_str::<serde_json::Value>(text)
+                .map_err(|_| "S03_HOST_MODEL_OUTPUT_NOT_STRICT_JSON")?;
+            if reported["topic_thread_id"].as_str() != Some(expected) {
+                return Err("S03_HOST_SIGNED_TOPIC_PARENT_RUN_ID_MISMATCH");
+            }
+        }
+        HostModelEventKind::WechatVisualCompletion => {
+            return Err("S03_HOST_STAGE_KIND_NOT_ADMITTED");
+        }
+    }
     Ok(ServerObservedModelTerminal {
         kind: intent.stage,
         phase: "candidate".into(),
@@ -483,6 +514,7 @@ mod tests {
             exact_authorized_instruction: instruction.clone(),
             topic_parent_receipt_ref: None,
             exact_topic_parent_output: None,
+            signed_topic_parent_model_run_id: None,
         };
         let observed = VerifiedAcpTransport {
             run_id: "wc_agent_run_fixture_0001".into(),
@@ -570,6 +602,7 @@ mod tests {
         wire.complete_model_text = Some(output);
         intent.topic_parent_receipt_ref = Some("authenticated-parent-receipt".into());
         intent.exact_topic_parent_output = Some("exact topic output".into());
+        intent.signed_topic_parent_model_run_id = Some("topic-thread-fixture".into());
         assert_eq!(
             correlate_host_owned_s03_stage(&intent, &wire).unwrap_err(),
             "S03_HOST_PARENT_TOPIC_BYTES_UNVERIFIED"
@@ -577,6 +610,9 @@ mod tests {
         intent
             .exact_authorized_instruction
             .push_str("exact topic output");
+        intent.exact_authorized_instruction.push_str(
+            "\nEXACT SIGNED PARENT TOPIC MODEL RUN ID: topic-thread-fixture"
+        );
         wire.prompt_sha256 = digest(intent.exact_authorized_instruction.as_bytes());
         let event = correlate_host_owned_s03_stage(&intent, &wire).unwrap();
         assert_eq!(
@@ -584,6 +620,35 @@ mod tests {
             Some("PENDING_USER_CONFIRMATION")
         );
         assert!(event.runtime_id.is_none());
+    }
+    #[test]
+    fn opportunity_parent_model_run_id_must_match_actual_signed_claim() {
+        let (mut intent, mut wire) = fixture();
+        intent.stage = HostModelEventKind::S03OpportunityExecution;
+        intent.installed_skill_name = "ruoshui-content-opportunity-selection".into();
+        intent.topic_parent_receipt_ref = Some("real-parent-receipt-0001".into());
+        intent.exact_topic_parent_output = Some("exact topic output".into());
+        intent.signed_topic_parent_model_run_id = Some("verified-parent-model-run-0001".into());
+        intent.exact_authorized_instruction.push_str(
+            "\nexact topic output\nverified-parent-model-run-0001"
+        );
+        let output = format!(
+            "{{\"source_sha256\":\"{}\",\"topic_thread_id\":\"unrelated-parent-model-run-0002\",\"options\":[{{\"mode\":\"A_DIRECT_SAME_TOPIC_MINIMAL_TITLE\",\"source_topic_retained\":true,\"proposed_title\":\"原题\"}},{{\"mode\":\"B_SAME_TOPIC_NEW_ANGLE\",\"source_topic_retained\":true,\"proposed_title\":\"同题新角度\"}}],\"s04\":\"HUMAN_SELECTION_PENDING\",\"saved\":false,\"host_auto_trigger_proven\":false}}",
+            "b".repeat(64)
+        );
+        wire.prompt_sha256 = digest(intent.exact_authorized_instruction.as_bytes());
+        wire.model_text_sha256 = digest(output.as_bytes());
+        wire.text_bytes = output.len() as u64;
+        wire.complete_model_text = Some(output);
+        assert_eq!(
+            correlate_host_owned_s03_stage(&intent, &wire).unwrap_err(),
+            "S03_HOST_SIGNED_TOPIC_PARENT_RUN_ID_MISMATCH"
+        );
+        intent.signed_topic_parent_model_run_id = None;
+        assert_eq!(
+            correlate_host_owned_s03_stage(&intent, &wire).unwrap_err(),
+            "S03_HOST_SIGNED_TOPIC_PARENT_RUN_ID_MISSING"
+        );
     }
     #[test]
     fn scope_or_stage_skill_mismatch_is_not_signable() {
