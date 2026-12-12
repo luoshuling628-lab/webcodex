@@ -132,17 +132,87 @@ pub(super) fn ruoshui_form_response_shape(
 /// against an independently verified exact comment preview, current SEALED
 /// Runtime and authenticated principal. Never call this with model-created
 /// data or count it as independently verified user approval.
+/// Exact schema of the **private** existing Python Owner preview readback.
+/// Deserialization validates shape but DOES NOT attest its transport origin.
+/// Do not promote this fixture to a model-callable API or production authority.
 #[cfg(test)]
-pub(super) fn ruoshui_comment_form_input_required(state: &str, preview_id: &str) -> Option<Value> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuoshuiCommentOwnerPreviewReadback {
+    state: String,
+    preview_id: String,
+    document_token: String,
+    comment_text: String,
+    comment_sha256: String,
+    target_scope_sha256: String,
+    expires_at_unix: u64,
+    identity_authority_verified: bool,
+    runtime_tool_admitted: bool,
+    approval_granted: bool,
+    external_write_performed: bool,
+}
+
+/// Source-only form fixture. A future **private, authenticated** Host→Owner
+/// readback must supply this value; model arguments are never that readback.
+/// This only produces display content and NEVER authorizes a Feishu POST.
+#[cfg(test)]
+pub(super) fn ruoshui_comment_form_input_required(
+    state: &str,
+    owner_readback: &Value,
+    now_unix: u64,
+) -> Option<Value> {
+    use sha2::{Digest, Sha256};
     let lower_hex = |value: &str, len: usize| {
         value.len() == len
             && value
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
     };
-    if !lower_hex(state, 64) || !lower_hex(preview_id, 32) {
+    let p: RuoshuiCommentOwnerPreviewReadback =
+        serde_json::from_value(owner_readback.clone()).ok()?;
+    if !lower_hex(state, 64)
+        || p.state != "PREPARED_PREVIEW_HOST_READBACK_ONLY"
+        || !lower_hex(&p.preview_id, 32)
+        || !(8..=128).contains(&p.document_token.len())
+        || !p.document_token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        || p.comment_text.trim().is_empty()
+        || p.comment_text.chars().count() > 3000
+        || p.comment_text
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+        || !lower_hex(&p.comment_sha256, 64)
+        || !lower_hex(&p.target_scope_sha256, 64)
+        || p.expires_at_unix <= now_unix
+        || p.expires_at_unix - now_unix > 900
+        || p.identity_authority_verified
+        || p.runtime_tool_admitted
+        || p.approval_granted
+        || p.external_write_performed
+    {
         return None;
     }
+    let body_digest = format!("{:x}", Sha256::digest(p.comment_text.as_bytes()));
+    if p.comment_sha256 != body_digest {
+        return None;
+    }
+    let mut target = Sha256::new();
+    target.update(b"ruoshui:feishu:docx-comment\0");
+    target.update(p.document_token.as_bytes());
+    target.update(b"\0");
+    target.update(p.comment_sha256.as_bytes());
+    target.update(b"\0");
+    target.update(p.preview_id.as_bytes());
+    if p.target_scope_sha256 != format!("{:x}", target.finalize()) {
+        return None;
+    }
+    // Never show Owner approval_code. Confirm what the Owner actually stored,
+    // not an excerpt or a body re-entered in untrusted model arguments.
+    let message = format!(
+        "请核对飞书文档及将要发送的完整评论：\n文档 Token：{}\n评论正文：\n{}\n预览编号：{}\n目标指纹：{}\n是否确认这条原始评论？",
+        p.document_token, p.comment_text, p.preview_id, p.target_scope_sha256
+    );
     Some(json!({
         "resultType": "input_required",
         "requestState": state,
@@ -151,10 +221,7 @@ pub(super) fn ruoshui_comment_form_input_required(state: &str, preview_id: &str)
                 "method": "elicitation/create",
                 "params": {
                     "mode": "form",
-                    "message": format!(
-                        "核对聊天中已经预览的飞书文档和评论内容，预览编号：{}。是否确认提交这条评论？",
-                        preview_id
-                    ),
+                    "message": message,
                     "requestedSchema": {"type": "object", "properties": {}},
                     "_meta": {
                         "openai/elicitation": {
