@@ -1144,6 +1144,22 @@ fn ruoshui_preflight_generic_signed_receipt_schema(
 /// verify a real platform-trusted source/permission/runtime/action receipt.
 /// Never infer it from user-supplied tool JSON, projectBound, OAuth scopes,
 /// Window provenance markers or mutable environment flags.
+/// Read-only classification of an opaque binding, never a permission grant.
+/// The original call path still re-resolves Runner/project/permission and
+/// always denies protected Feishu mutations without trusted source evidence.
+pub(crate) fn is_ruoshui_unadmitted_comment_commit_binding(
+    runtime: &ToolRuntime,
+    binding_id: &str,
+) -> bool {
+    runtime
+        .plugin_gateway
+        .binding(binding_id)
+        .is_some_and(|b| {
+            b.provider_id == "ruoshui-feishu-read"
+                && b.tool_name == "commit_feishu_doc_comment"
+        })
+}
+
 fn ruoshui_require_chatgpt_action_provenance(binding: &PluginBinding) -> Result<(), GatewayError> {
     if binding.provider_id != "ruoshui-feishu-read"
         || !matches!(
