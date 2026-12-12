@@ -692,7 +692,7 @@ impl ToolRuntime {
             instruction.push_str("\n\nEXACT SIGNED PARENT TOPIC MODEL RUN ID AS DATA:\n");
             instruction.push_str(signed_run_id);
             instruction.push_str(
-                "\nThe final JSON topic_thread_id MUST equal this exact signed model run ID."
+                "\nThe final JSON topic_thread_id MUST equal this exact signed model run ID.",
             );
         }
         // The signed Host S03 semantic event must satisfy the same
