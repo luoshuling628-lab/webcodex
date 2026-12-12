@@ -53,7 +53,8 @@ pub struct AuthContext {
     /// every other credential class keeps this empty.
     pub project_root_scopes: Vec<PathBuf>,
     /// Verified at the HTTP ingress; not an executable Native grant.
-    pub(crate) verified_platform_action: Option<super::platform_user_action::VerifiedPlatformAction>,
+    pub(crate) verified_platform_action:
+        Option<super::platform_user_action::VerifiedPlatformAction>,
 }
 
 impl AuthContext {

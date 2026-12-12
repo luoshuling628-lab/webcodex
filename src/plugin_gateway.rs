@@ -1518,18 +1518,22 @@ fn ruoshui_inspect_signed_platform_action_without_mutation(
         return Ok(());
     }
     // An absent proof is handled by the existing unconditional write guard.
-    let Some((auth, proof)) = auth.and_then(|a| {
-        a.verified_platform_action.as_ref().map(|p| (a, &p.claims))
-    }) else {
+    let Some((auth, proof)) =
+        auth.and_then(|a| a.verified_platform_action.as_ref().map(|p| (a, &p.claims)))
+    else {
         return Ok(());
     };
-    let denied = || GatewayError::local(
-        "HOST_ACTION_SIGNED_SOURCE_SCOPE_MISMATCH",
-        "The external signature is not bound to the exact original prepared subject",
-    );
+    let denied = || {
+        GatewayError::local(
+            "HOST_ACTION_SIGNED_SOURCE_SCOPE_MISMATCH",
+            "The external signature is not bound to the exact original prepared subject",
+        )
+    };
     let project = binding.project.as_ref().ok_or_else(denied)?;
-    let preview_id = arguments.get("preview_id")
-        .and_then(Value::as_str).ok_or_else(denied)?;
+    let preview_id = arguments
+        .get("preview_id")
+        .and_then(Value::as_str)
+        .ok_or_else(denied)?;
     if proof.binding_id != binding_id
         || proof.tool != binding.tool_name
         || proof.project_id != project.canonical_id
@@ -1542,7 +1546,11 @@ fn ruoshui_inspect_signed_platform_action_without_mutation(
     // The prepared comment content comes from the original Owner/Native
     // result, not from the platform header, model or an arbitrary preview ID.
     let owner = runtime.require_ruoshui_comment_prepare_owner_at(
-        auth, binding, project, preview_id, ruoshui_now_seconds(),
+        auth,
+        binding,
+        project,
+        preview_id,
+        ruoshui_now_seconds(),
     )?;
     let mut target = Sha256::new();
     target.update(b"ruoshui:feishu:docx-comment\0");
@@ -1898,7 +1906,11 @@ async fn call_plugin(
     // If the platform does not expose a trusted exact-action provenance, deny
     // BEFORE consuming any one-shot operator approval or dispatching effects.
     ruoshui_inspect_signed_platform_action_without_mutation(
-        &runtime.plugin_gateway, &binding_id, &observed, &arguments, auth,
+        &runtime.plugin_gateway,
+        &binding_id,
+        &observed,
+        &arguments,
+        auth,
     )?;
     ruoshui_require_chatgpt_action_provenance(&observed)?;
     if let Some(receipt) =

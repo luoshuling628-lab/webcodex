@@ -37,6 +37,7 @@ fn auth_context(username: Option<&str>, is_bootstrap: bool) -> crate::auth::Auth
         project_grant_id: None,
 
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     }
 }
 
@@ -61,6 +62,7 @@ fn agent_auth_context(
         project_grant_id: None,
 
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     }
 }
 
@@ -83,6 +85,7 @@ fn oauth_bridge_auth_context(hash: &str, scopes: Vec<&str>) -> crate::auth::Auth
         project_grant_id: None,
 
         project_root_scopes: Vec::new(),
+        verified_platform_action: None,
     }
 }
 

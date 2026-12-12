@@ -790,7 +790,11 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
                 .unwrap_or_default()
                 .as_secs();
             crate::auth::platform_user_action::verify_signed_request_header(
-                raw, auth.as_ref(), &request.method, &request.params, now,
+                raw,
+                auth.as_ref(),
+                &request.method,
+                &request.params,
+                now,
             )
         });
         if let (Some(subject), Some(verified)) = (auth.as_mut(), valid) {
@@ -799,13 +803,22 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
             let status = StatusCode::FORBIDDEN;
             guard.parsed("signed_chatgpt_action_source_invalid");
             guard.response_serialized(
-                status.as_u16(), None, Some(false), None,
+                status.as_u16(),
+                None,
+                Some(false),
+                None,
                 "signed_chatgpt_action_source_invalid",
             );
             res.status_code(status);
-            res.render(json_error(status, "Signed ChatGPT action source was not verified"));
+            res.render(json_error(
+                status,
+                "Signed ChatGPT action source was not verified",
+            ));
             guard.handler_returned(
-                status.as_u16(), None, Some(false), None,
+                status.as_u16(),
+                None,
+                Some(false),
+                None,
                 "signed_chatgpt_action_source_invalid",
             );
             return;
