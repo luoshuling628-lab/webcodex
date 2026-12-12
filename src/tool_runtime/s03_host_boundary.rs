@@ -147,6 +147,94 @@ fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Verify the MODEL'S S03 output contract before the trusted Host ledger may
+/// sign a semantic-stage receipt. ACP byte correspondence alone only proves
+/// transport: it must never certify an arbitrary model string as a compliant
+/// Topic/Opportunity execution.
+///
+/// The original S02 title and demand evidence still require an independent
+/// upstream Host owner; this check is necessary but not sufficient for release.
+pub(crate) fn validate_s03_model_output_contract(
+    stage: HostModelEventKind,
+    source_sha256: &str,
+    complete_model_text: &str,
+) -> Result<(), &'static str> {
+    let parsed: serde_json::Value = serde_json::from_str(complete_model_text)
+        .map_err(|_| "S03_HOST_MODEL_OUTPUT_NOT_STRICT_JSON")?;
+    let body = parsed
+        .as_object()
+        .ok_or("S03_HOST_MODEL_OUTPUT_NOT_OBJECT")?;
+    if body.get("source_sha256").and_then(|x| x.as_str()) != Some(source_sha256) {
+        return Err("S03_HOST_MODEL_OUTPUT_SOURCE_SHA_MISMATCH");
+    }
+    if body.get("saved").and_then(|x| x.as_bool()) != Some(false)
+        || body.get("host_auto_trigger_proven").and_then(|x| x.as_bool()) != Some(false)
+        || body.get("published").and_then(|x| x.as_bool()) == Some(true)
+        || body.get("draft_created").and_then(|x| x.as_bool()) == Some(true)
+        || body.get("s04_human_selection_completed").and_then(|x| x.as_bool()) == Some(true)
+    {
+        return Err("S03_HOST_MODEL_OUTPUT_FALSE_PERSISTENCE_OR_AUTHORITY");
+    }
+    match stage {
+        HostModelEventKind::S03TopicExecution => {
+            if body.get("topic").and_then(|x| x.as_str()).is_none_or(|x| x.trim().is_empty())
+                || body.get("performance").and_then(|x| x.as_str()) != Some("UNKNOWN")
+                || body.get("existing_match").and_then(|x| x.as_str()) != Some("UNCHECKED")
+            {
+                return Err("S03_HOST_TOPIC_OUTPUT_CONTRACT_INVALID");
+            }
+        }
+        HostModelEventKind::S03OpportunityExecution => {
+            if body.get("s04").and_then(|x| x.as_str())
+                != Some("HUMAN_SELECTION_PENDING")
+                || body.get("topic_thread_id").and_then(|x| x.as_str()).is_none_or(|x| x.trim().is_empty())
+            {
+                return Err("S03_HOST_OPPORTUNITY_S04_OR_PARENT_INVALID");
+            }
+            let options = body.get("options").and_then(|x| x.as_array())
+                .ok_or("S03_HOST_OPPORTUNITY_OPTIONS_INVALID")?;
+            if options.len() < 2 || options.len() > 16 {
+                return Err("S03_HOST_OPPORTUNITY_OPTIONS_INVALID");
+            }
+            let approved_modes = [
+                "A_DIRECT_SAME_TOPIC_MINIMAL_TITLE",
+                "B_SAME_TOPIC_NEW_ANGLE",
+                "C_SAME_TOPIC_NEW_ARTICLE_TYPE",
+                "D_SAME_TOPIC_RUOSHUI_VALUE_UPGRADE",
+                "E_CROSS_TOPIC_MECHANISM_TRANSFER",
+            ];
+            for (index, value) in options.iter().enumerate() {
+                let option = value.as_object()
+                    .ok_or("S03_HOST_OPPORTUNITY_OPTION_INVALID")?;
+                let mode = option.get("mode").and_then(|x| x.as_str())
+                    .ok_or("S03_HOST_OPPORTUNITY_MODE_INVALID")?;
+                if !approved_modes.contains(&mode)
+                    || option.get("proposed_title").and_then(|x| x.as_str())
+                        .is_none_or(|x| x.trim().is_empty())
+                    || (mode != "E_CROSS_TOPIC_MECHANISM_TRANSFER"
+                        && option.get("source_topic_retained").and_then(|x| x.as_bool())
+                            != Some(true))
+                    || (mode == "E_CROSS_TOPIC_MECHANISM_TRANSFER"
+                        && option.get("reason").and_then(|x| x.as_str())
+                            .is_none_or(|x| x.trim().is_empty()))
+                {
+                    return Err("S03_HOST_OPPORTUNITY_OPTION_INVALID");
+                }
+                if index == 0 && (mode != "A_DIRECT_SAME_TOPIC_MINIMAL_TITLE"
+                    || option.get("source_topic_retained").and_then(|x| x.as_bool())
+                        != Some(true))
+                {
+                    return Err("S03_HOST_ORIGINAL_TOPIC_TITLE_NOT_FIRST");
+                }
+            }
+        }
+        HostModelEventKind::WechatVisualCompletion => {
+            return Err("S03_HOST_STAGE_KIND_NOT_ADMITTED");
+        }
+    }
+    Ok(())
+}
+
 /// Verifies only Host-supplied candidate intent and the bounded observed wire.
 /// A real Host-owned intent registration producer is a separate required gate.
 pub(crate) fn correlate_host_owned_s03_stage(
@@ -212,6 +300,7 @@ pub(crate) fn correlate_host_owned_s03_stage(
     {
         return Err("S03_HOST_COMPLETE_MODEL_OUTPUT_DIGEST_MISMATCH");
     }
+    validate_s03_model_output_contract(intent.stage, &intent.source_sha256, text)?;
     match intent.stage {
         HostModelEventKind::S03TopicExecution => {
             if intent.topic_parent_receipt_ref.is_some()
@@ -348,7 +437,10 @@ mod tests {
     fn fixture() -> (HostOwnedS03StageIntent, VerifiedAcpTransport) {
         let skill = "# Topic Discovery\nsource-bound-context\n".repeat(3);
         let instruction = format!("Host authorized full Skill:\n{skill}\nExact source context.");
-        let output = "{\"topic\":\"fixture\"}".to_string();
+        let output = format!(
+            "{{\"source_sha256\":\"{}\",\"topic\":\"fixture\",\"performance\":\"UNKNOWN\",\"existing_match\":\"UNCHECKED\",\"saved\":false,\"host_auto_trigger_proven\":false}}",
+            "b".repeat(64)
+        );
         let intent = HostOwnedS03StageIntent {
             stage: HostModelEventKind::S03TopicExecution,
             scope: "RUOSHUI_VIRAL_REPLICATION_S03_ONLY".into(),
@@ -444,6 +536,13 @@ mod tests {
             correlate_host_owned_s03_stage(&intent, &wire).unwrap_err(),
             "S03_HOST_PARENT_TOPIC_BYTES_UNVERIFIED"
         );
+        let output = format!(
+            "{{\"source_sha256\":\"{}\",\"topic_thread_id\":\"topic-thread-fixture\",\"options\":[{{\"mode\":\"A_DIRECT_SAME_TOPIC_MINIMAL_TITLE\",\"source_topic_retained\":true,\"proposed_title\":\"原题最小改动\"}},{{\"mode\":\"B_SAME_TOPIC_NEW_ANGLE\",\"source_topic_retained\":true,\"proposed_title\":\"同题新角度\"}}],\"s04\":\"HUMAN_SELECTION_PENDING\",\"saved\":false,\"host_auto_trigger_proven\":false}}",
+            "b".repeat(64)
+        );
+        wire.model_text_sha256 = digest(output.as_bytes());
+        wire.text_bytes = output.len() as u64;
+        wire.complete_model_text = Some(output);
         intent.topic_parent_receipt_ref = Some("authenticated-parent-receipt".into());
         intent.exact_topic_parent_output = Some("exact topic output".into());
         assert_eq!(
@@ -669,6 +768,81 @@ mod tests {
         assert_eq!(
             verify_canonical_skill_git_blob("hello\n", "not-a-git-sha").unwrap_err(),
             "S03_HOST_CANONICAL_SKILL_BLOB_INVALID"
+        );
+    }
+
+    #[test]
+    fn signed_semantics_reject_non_json_and_wrong_source() {
+        let (intent, mut wire) = fixture();
+        wire.complete_model_text = Some("not-json".into());
+        wire.model_text_sha256 = digest(b"not-json");
+        wire.text_bytes = 8;
+        assert_eq!(
+            correlate_host_owned_s03_stage(&intent, &wire).unwrap_err(),
+            "S03_HOST_MODEL_OUTPUT_NOT_STRICT_JSON"
+        );
+        let text = r#"{"source_sha256":"wrong","topic":"fake","performance":"UNKNOWN","existing_match":"UNCHECKED","saved":false,"host_auto_trigger_proven":false}"#;
+        assert_eq!(
+            validate_s03_model_output_contract(intent.stage, &intent.source_sha256, text).unwrap_err(),
+            "S03_HOST_MODEL_OUTPUT_SOURCE_SHA_MISMATCH"
+        );
+    }
+
+    #[test]
+    fn signed_semantics_reject_self_proclaimed_save_and_auto_dispatch() {
+        let (intent, wire) = fixture();
+        let ok: serde_json::Value = serde_json::from_str(
+            wire.complete_model_text.as_deref().unwrap()
+        ).unwrap();
+        for (field, value) in [
+            ("saved", true),
+            ("host_auto_trigger_proven", true),
+            ("published", true),
+            ("draft_created", true),
+            ("s04_human_selection_completed", true),
+        ] {
+            let mut copy = ok.clone();
+            copy[field] = serde_json::json!(value);
+            assert_eq!(
+                validate_s03_model_output_contract(intent.stage, &intent.source_sha256, &copy.to_string()).unwrap_err(),
+                "S03_HOST_MODEL_OUTPUT_FALSE_PERSISTENCE_OR_AUTHORITY"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_opportunity_requires_original_minimal_title_first_and_s04_hold() {
+        let (intent, _) = fixture();
+        let base = serde_json::json!({
+            "source_sha256": intent.source_sha256,
+            "topic_thread_id": "topic-thread-fixture",
+            "s04": "HUMAN_SELECTION_PENDING",
+            "saved": false,
+            "host_auto_trigger_proven": false,
+            "options": [
+                {"mode":"A_DIRECT_SAME_TOPIC_MINIMAL_TITLE","source_topic_retained":true,"proposed_title":"原题微调"},
+                {"mode":"B_SAME_TOPIC_NEW_ANGLE","source_topic_retained":true,"proposed_title":"同题角度"}
+            ]
+        });
+        let stage = HostModelEventKind::S03OpportunityExecution;
+        assert!(validate_s03_model_output_contract(stage, &intent.source_sha256, &base.to_string()).is_ok());
+        let mut swapped = base.clone();
+        swapped["options"].as_array_mut().unwrap().swap(0, 1);
+        assert_eq!(
+            validate_s03_model_output_contract(stage, &intent.source_sha256, &swapped.to_string()).unwrap_err(),
+            "S03_HOST_ORIGINAL_TOPIC_TITLE_NOT_FIRST"
+        );
+        let mut selected = base.clone();
+        selected["s04"] = serde_json::json!("HUMAN_SELECTED");
+        assert_eq!(
+            validate_s03_model_output_contract(stage, &intent.source_sha256, &selected.to_string()).unwrap_err(),
+            "S03_HOST_OPPORTUNITY_S04_OR_PARENT_INVALID"
+        );
+        let mut fake_same_topic = base;
+        fake_same_topic["options"][1]["source_topic_retained"] = serde_json::json!(false);
+        assert_eq!(
+            validate_s03_model_output_contract(stage, &intent.source_sha256, &fake_same_topic.to_string()).unwrap_err(),
+            "S03_HOST_OPPORTUNITY_OPTION_INVALID"
         );
     }
 
