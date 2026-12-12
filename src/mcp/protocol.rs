@@ -65,8 +65,10 @@ pub(super) fn ruoshui_openai_form_mrtr_advertised(params: &Value) -> bool {
     let Some(caps) = request_client_capabilities(params) else {
         return false;
     };
-    caps.pointer("/elicitation/form").is_some_and(Value::is_object)
-        && caps.pointer("/extensions/openai~1elicitation/form")
+    caps.pointer("/elicitation/form")
+        .is_some_and(Value::is_object)
+        && caps
+            .pointer("/extensions/openai~1elicitation/form")
             .is_some_and(Value::is_object)
 }
 
@@ -108,11 +110,14 @@ pub(super) fn ruoshui_form_response_shape(
         Some("decline" | "cancel") if answer.len() == 1 => {
             RuoshuiFormResponseShape::DeclinedOrCancelled
         }
-        Some("accept") if answer.len() == 2
-            && answer.get("content").and_then(Value::as_object)
-                .is_some_and(|content| {
-                    content.len() == 1 && content.get("confirm") == Some(&Value::Bool(true))
-                }) =>
+        Some("accept")
+            if answer.len() == 2
+                && answer
+                    .get("content")
+                    .and_then(Value::as_object)
+                    .is_some_and(|content| {
+                        content.len() == 1 && content.get("confirm") == Some(&Value::Bool(true))
+                    }) =>
         {
             // This is only schema-valid client input. Nothing is authorized.
             RuoshuiFormResponseShape::AcceptedUnverified
