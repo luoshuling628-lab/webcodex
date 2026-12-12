@@ -167,23 +167,25 @@ fn ruoshui_comment_form_shows_exact_owner_stored_document_and_full_body_only() {
         "external_write_performed": false
     });
     let build = |preview: &serde_json::Value, now| {
-        crate::mcp::protocol::ruoshui_comment_form_input_required(
-            &request_state,
-            preview,
-            now,
-        )
+        crate::mcp::protocol::ruoshui_comment_form_input_required(&request_state, preview, now)
     };
     let spec = build(&readback, 1000).expect("source-only readback shape");
     assert_eq!(spec["resultType"], "input_required");
     assert_eq!(spec["requestState"], request_state);
-    assert_eq!(spec["inputRequests"]["confirm_comment"]["method"], "elicitation/create");
-    assert_eq!(spec["inputRequests"]["confirm_comment"]["params"]["mode"], "form");
+    assert_eq!(
+        spec["inputRequests"]["confirm_comment"]["method"],
+        "elicitation/create"
+    );
+    assert_eq!(
+        spec["inputRequests"]["confirm_comment"]["params"]["mode"],
+        "form"
+    );
     assert_eq!(
         spec["inputRequests"]["confirm_comment"]["params"]["requestedSchema"],
         json!({"type":"object","properties":{}})
     );
-    let inner = &spec["inputRequests"]["confirm_comment"]["params"]["_meta"]
-        ["openai/elicitation"]["requestedSchema"];
+    let inner = &spec["inputRequests"]["confirm_comment"]["params"]["_meta"]["openai/elicitation"]
+        ["requestedSchema"];
     assert_eq!(inner["type"], "object");
     assert_eq!(inner["properties"]["confirm"]["type"], "boolean");
     assert_eq!(inner["required"], json!(["confirm"]));
@@ -195,39 +197,70 @@ fn ruoshui_comment_form_shows_exact_owner_stored_document_and_full_body_only() {
     assert!(message.contains(&target_sha));
     assert!(message.contains(&preview_id));
     assert!(!message.contains("approval_code"));
-    for forbidden in ["runtime_admitted", "host_action_verified", "write_authorized"] {
+    for forbidden in [
+        "runtime_admitted",
+        "host_action_verified",
+        "write_authorized",
+    ] {
         assert!(spec.get(forbidden).is_none());
     }
     let mut invalid = readback.clone();
     invalid["comment_text"] = json!("模型替换的正文");
-    assert!(build(&invalid, 1000).is_none(), "body hash must match original");
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "body hash must match original"
+    );
     invalid = readback.clone();
     invalid["comment_sha256"] = json!("0".repeat(64));
-    assert!(build(&invalid, 1000).is_none(), "body hash may not be replaced");
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "body hash may not be replaced"
+    );
     invalid = readback.clone();
     invalid["target_scope_sha256"] = json!("0".repeat(64));
-    assert!(build(&invalid, 1000).is_none(), "target hash must match Owner formula");
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "target hash must match Owner formula"
+    );
     invalid = readback.clone();
     invalid["document_token"] = json!("doxcnOtherDocumentToken2026");
-    assert!(build(&invalid, 1000).is_none(), "document substitution denied");
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "document substitution denied"
+    );
     invalid = readback.clone();
     invalid["preview_id"] = json!("c".repeat(32));
-    assert!(build(&invalid, 1000).is_none(), "preview substitution denied");
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "preview substitution denied"
+    );
     invalid = readback.clone();
     invalid["approval_code"] = json!("SECRET88");
     assert!(build(&invalid, 1000).is_none(), "secret field forbidden");
     invalid = readback.clone();
     invalid["identity_authority_verified"] = json!(true);
-    assert!(build(&invalid, 1000).is_none(), "owner cannot mint Host identity");
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "owner cannot mint Host identity"
+    );
     invalid = readback.clone();
     invalid["runtime_tool_admitted"] = json!(true);
-    assert!(build(&invalid, 1000).is_none(), "owner cannot admit runtime");
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "owner cannot admit runtime"
+    );
     invalid = readback.clone();
     invalid["approval_granted"] = json!(true);
-    assert!(build(&invalid, 1000).is_none(), "owner cannot grant approval");
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "owner cannot grant approval"
+    );
     invalid = readback.clone();
     invalid["external_write_performed"] = json!(true);
-    assert!(build(&invalid, 1000).is_none(), "readback cannot report POST");
+    assert!(
+        build(&invalid, 1000).is_none(),
+        "readback cannot report POST"
+    );
     invalid = readback.clone();
     invalid["state"] = json!("CONSUMED");
     assert!(build(&invalid, 1000).is_none());
@@ -237,13 +270,20 @@ fn ruoshui_comment_form_shows_exact_owner_stored_document_and_full_body_only() {
     invalid = readback.clone();
     invalid["comment_text"] = json!("a\u{0000}b");
     assert!(build(&invalid, 1000).is_none());
-    assert!(build(&readback, 1200).is_none(), "expires at exact deadline");
-    assert!(build(&readback, 0).is_none(), "unbounded future expiry invalid");
+    assert!(
+        build(&readback, 1200).is_none(),
+        "expires at exact deadline"
+    );
+    assert!(
+        build(&readback, 0).is_none(),
+        "unbounded future expiry invalid"
+    );
     assert!(crate::mcp::protocol::ruoshui_comment_form_input_required(
         "model-supplied-state",
         &readback,
         1000,
-    ).is_none());
+    )
+    .is_none());
 }
 
 #[test]

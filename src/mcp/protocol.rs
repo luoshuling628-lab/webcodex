@@ -174,7 +174,8 @@ pub(super) fn ruoshui_comment_form_input_required(
         || p.state != "PREPARED_PREVIEW_HOST_READBACK_ONLY"
         || !lower_hex(&p.preview_id, 32)
         || !(8..=128).contains(&p.document_token.len())
-        || !p.document_token
+        || !p
+            .document_token
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
         || p.comment_text.trim().is_empty()
