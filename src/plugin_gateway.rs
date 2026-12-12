@@ -206,7 +206,11 @@ impl PluginGatewayRuntime {
         let Some(record) = pending.get(request_state) else {
             return Err("RUOSHUI_COMMENT_FORM_MISSING_OR_REPLAYED");
         };
-        if now < record.issued_at || record.expires_at <= now || !scope.shape_valid() || record.scope != *scope {
+        if now < record.issued_at
+            || record.expires_at <= now
+            || !scope.shape_valid()
+            || record.scope != *scope
+        {
             return Err("RUOSHUI_COMMENT_FORM_EXPIRED_OR_SCOPE_CHANGED");
         }
         pending.remove(request_state);
