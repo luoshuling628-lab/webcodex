@@ -60,6 +60,11 @@ pub(crate) struct PluginGatewayRuntime {
     // Server-only and volatile: a restart drops approvals rather than replaying
     // stale user decisions. The existing Owner persists effect/UNKNOWN receipts.
     ruoshui_operator_approvals: Mutex<HashMap<String, RuoshuiOperatorApproval>>,
+    // Source-only and Server-private. PREPARE responses from the original
+    // authenticated Native binding are correlated with a stable managed OAuth
+    // subject. A server restart drops these records and therefore denies reads.
+    // This is *not* original ChatGPT user-turn provenance or POST authority.
+    ruoshui_comment_prepare_owners: Mutex<HashMap<String, RuoshuiCommentPrepareOwner>>,
     // Source-only state candidate, not active until Host has trusted preview/runtime.
     #[cfg(test)]
     ruoshui_comment_form_states: Mutex<HashMap<String, RuoshuiCommentFormState>>,
@@ -79,6 +84,164 @@ struct RuoshuiOperatorApproval {
     plan_sha256: String,
     code_hash: [u8; 32],
     expires_at: u64,
+}
+
+const RUOSHUI_COMMENT_PREPARED_MAX_PENDING: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RuoshuiCommentPrepareOwner {
+    user_id: String,
+    oauth_client_id: String,
+    project: BoundPluginProject,
+    runner_client_id: String,
+    runner_instance_id: String,
+    provider_instance_id: String,
+    document_token: String,
+    comment_sha256: String,
+    expires_at_unix: u64,
+}
+
+/// Validate a genuine Native *prepare-result* projection against Server-side
+/// input and the authenticated exact bound Project. No approval secret or
+/// requestState is stored. This alone does NOT attest a ChatGPT human action.
+fn ruoshui_prepared_owner_from_result(
+    auth: &AuthContext,
+    binding: &PluginBinding,
+    input: &Value,
+    result: &PluginToolResult,
+    now: u64,
+) -> Option<(String, RuoshuiCommentPrepareOwner)> {
+    if binding.provider_id != "ruoshui-feishu-read"
+        || binding.tool_name != "prepare_feishu_doc_comment"
+        || !binding.schema.project_bound
+        || result.is_error
+    {
+        return None;
+    }
+    let (user_id, oauth_client_id) = auth.managed_oauth_window_identity()?;
+    let project = binding.project.as_ref()?.clone();
+    let requested_document = input.get("document_token")?.as_str()?;
+    let requested_comment = input.get("comment_text")?.as_str()?;
+    if requested_comment.trim().is_empty()
+        || requested_comment.chars().count() > 3000
+        || !requested_document.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+        })
+        || !(8..=128).contains(&requested_document.len())
+    {
+        return None;
+    }
+    // Only a returned Native result, never a model-provided approval_code,
+    // can establish the correlation. Accept either structuredContent or the
+    // existing Provider's one JSON text result, never mixed competing claims.
+    let body = if let Some(v) = result.structured_content.as_ref() {
+        v.clone()
+    } else if let [PluginContent::Text { text }] = result.content.as_slice() {
+        serde_json::from_str::<Value>(text).ok()?
+    } else {
+        return None;
+    };
+    let claim = body.get("result").unwrap_or(&body);
+    if claim.get("state")?.as_str()? != "DOCX_COMMENT_PREVIEW_ONLY"
+        || claim.get("external_post_performed")?.as_bool()? != false
+        || claim.get("requires_later_user_confirmation")?.as_bool()? != true
+        || claim.get("trusted_chat_turn_provenance_attested")?.as_bool()? != false
+        || claim.get("document_token")?.as_str()? != requested_document
+    {
+        return None;
+    }
+    let preview_id = claim.get("preview_id")?.as_str()?;
+    if preview_id.len() != 32
+        || !preview_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    let comment_sha256 = format!("{:x}", Sha256::digest(requested_comment.as_bytes()));
+    if claim.get("comment_sha256")?.as_str()? != comment_sha256 {
+        return None;
+    }
+    let expires_at_unix = claim.get("expires_at_unix")?.as_u64()?;
+    if expires_at_unix <= now || expires_at_unix.saturating_sub(now) > 900 {
+        return None;
+    }
+    Some((
+        preview_id.to_owned(),
+        RuoshuiCommentPrepareOwner {
+            user_id: user_id.to_owned(),
+            oauth_client_id: oauth_client_id.to_owned(),
+            project,
+            runner_client_id: binding.client_id.clone(),
+            runner_instance_id: binding.runner_instance_id.clone(),
+            provider_instance_id: binding.provider_instance_id.clone(),
+            document_token: requested_document.to_owned(),
+            comment_sha256,
+            expires_at_unix,
+        },
+    ))
+}
+
+impl PluginGatewayRuntime {
+    fn remember_ruoshui_comment_prepare_at(
+        &self,
+        auth: Option<&AuthContext>,
+        binding: &PluginBinding,
+        input: &Value,
+        result: &PluginToolResult,
+        now: u64,
+    ) {
+        if binding.provider_id != "ruoshui-feishu-read"
+            || binding.tool_name != "prepare_feishu_doc_comment"
+        {
+            return;
+        }
+        let Some((pid, owner)) = auth.and_then(|a| {
+            ruoshui_prepared_owner_from_result(a, binding, input, result, now)
+        }) else {
+            return;
+        };
+        let mut pending = self.ruoshui_comment_prepare_owners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.retain(|_, record| record.expires_at_unix > now);
+        if pending.len() >= RUOSHUI_COMMENT_PREPARED_MAX_PENDING
+            || pending.contains_key(&pid)
+        {
+            return;
+        }
+        pending.insert(pid, owner);
+    }
+
+    fn require_ruoshui_comment_prepare_owner_at(
+        &self,
+        auth: &AuthContext,
+        binding: &PluginBinding,
+        project: &BoundPluginProject,
+        preview_id: &str,
+        now: u64,
+    ) -> Result<RuoshuiCommentPrepareOwner, GatewayError> {
+        let denied = || GatewayError::local(
+            "ruoshui_comment_preview_subject_unverified",
+            "No same-subject, same-Project authenticated original prepare record exists",
+        );
+        let (user, client) = auth.managed_oauth_window_identity().ok_or_else(denied)?;
+        let pending = self.ruoshui_comment_prepare_owners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let owner = pending.get(preview_id).ok_or_else(denied)?;
+        if owner.expires_at_unix <= now
+            || owner.user_id != user
+            || owner.oauth_client_id != client
+            || owner.project != *project
+            || owner.runner_client_id != binding.client_id
+            || owner.runner_instance_id != binding.runner_instance_id
+            || owner.provider_instance_id != binding.provider_instance_id
+        {
+            return Err(denied());
+        }
+        Ok(owner.clone())
+    }
 }
 
 // Source-only Host MRTR issuance/resume state. Do not translate a client
@@ -1509,6 +1672,16 @@ pub(crate) async fn read_ruoshui_comment_preview_private(
             "The exact Project changed before private readback",
         ));
     }
+    // A 128-bit preview ID is an identifier, not a user/tenant capability.
+    // This Server-side correlation must exist before any Runner/ledger read.
+    // No caller-supplied subject or OAuth claim may create it.
+    let owner = runtime.plugin_gateway.require_ruoshui_comment_prepare_owner_at(
+        auth,
+        &binding,
+        &current_project,
+        preview_id,
+        ruoshui_now_seconds(),
+    )?;
     let request = PluginGatewayRequest::RuoshuiCommentPreviewRead {
         provider_id: binding.provider_id,
         provider_instance_id: binding.provider_instance_id,
@@ -1545,8 +1718,17 @@ pub(crate) async fn read_ruoshui_comment_preview_private(
             "Prepared comment preview is no longer usable",
         ));
     }
-    // This is intentionally just Owner source data. It is NOT a Runtime
-    // admission proof, ChatGPT action grant, or writable approval receipt.
+    if preview.document_token != owner.document_token
+        || preview.comment_sha256 != owner.comment_sha256
+        || preview.expires_at_unix != owner.expires_at_unix
+    {
+        return Err(GatewayError::local(
+            "ruoshui_comment_preview_subject_or_body_changed",
+            "The original prepared subject's exact document/body no longer matches Owner",
+        ));
+    }
+    // This is still only read-only Owner data, not original ChatGPT action
+    // provenance, user approval, Runtime admission or write authority.
     Ok(preview)
 }
 
@@ -1671,6 +1853,13 @@ async fn call_plugin(
     // Deliberately do not re-list/re-resolve the provider here. The exact
     // provider instance, tool name, and schema from this binding are the only
     // legal dispatch target.
+    // Capture only the original comment prepare's exact inputs for
+    // correlation *after* a successful Native result, without retaining the
+    // future approval_code or writing any Feishu data here.
+    let comment_prepare_input = (observed.provider_id == "ruoshui-feishu-read"
+        && observed.tool_name == "prepare_feishu_doc_comment")
+        .then(|| arguments.clone());
+    let comment_prepare_binding = observed.clone();
     let response = match execute_exact(
         runtime,
         &runner,
@@ -1726,7 +1915,18 @@ async fn call_plugin(
         return Err(error);
     }
     match response.payload {
-        Some(PluginGatewayResponsePayload::ToolResult { result }) => Ok(result),
+        Some(PluginGatewayResponsePayload::ToolResult { result }) => {
+            if let Some(original_input) = comment_prepare_input.as_ref() {
+                runtime.plugin_gateway.remember_ruoshui_comment_prepare_at(
+                    auth,
+                    &comment_prepare_binding,
+                    original_input,
+                    &result,
+                    ruoshui_now_seconds(),
+                );
+            }
+            Ok(result)
+        }
         _ => Err(GatewayError::local(
             "invalid_plugin_result",
             "Runner returned an unexpected Plugin tool result",
@@ -3250,5 +3450,151 @@ mod ruoshui_comment_private_readback_binding_tests {
         let mut missing = observation("prepare_feishu_doc_comment", "ruoshui-feishu-read", true);
         missing.project = None;
         assert!(ruoshui_private_comment_project(&missing).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ruoshui_comment_prepare_subject_isolation_tests {
+    use super::*;
+
+    fn managed(user: &str, client: &str) -> AuthContext {
+        let mut auth = AuthContext::new(crate::auth::AuthKind::OAuth2Token);
+        auth.user_id = Some(user.into());
+        auth.allowed_client_id = Some(client.into());
+        auth.token_kind = Some("oauth2".into());
+        auth
+    }
+
+    fn observation() -> PluginBinding {
+        PluginBinding {
+            client_id: "ruoshui-runner".into(),
+            runner_instance_id: "frozen-runner".into(),
+            provider_id: "ruoshui-feishu-read".into(),
+            provider_instance_id: "frozen-native".into(),
+            tool_name: "prepare_feishu_doc_comment".into(),
+            schema: PluginSchemaObservation {
+                project_bound: true,
+                input_schema: json!({"type":"object"}),
+                output_schema: None,
+                annotations: None,
+            },
+            project: Some(BoundPluginProject {
+                canonical_id: "agent:ruoshui-project".into(),
+                target: PluginProjectTarget {
+                    project_id: "ruoshui-local".into(),
+                    root_fingerprint: "original-project-root".into(),
+                },
+            }),
+        }
+    }
+
+    fn prepared() -> (Value, PluginToolResult) {
+        let doc = "doxcnRuoshuiOriginalDoc".to_string();
+        let comment = "完整评论正文，包含换行\n第二行".to_string();
+        let sha = format!("{:x}", Sha256::digest(comment.as_bytes()));
+        let input = json!({"document_token":doc,"comment_text":comment});
+        let result = PluginToolResult {
+            content: vec![],
+            structured_content: Some(json!({"result":{
+                "state":"DOCX_COMMENT_PREVIEW_ONLY",
+                "preview_id":"a".repeat(32),
+                "document_token":doc,
+                "comment_sha256":sha,
+                "approval_code":"SECRET_NOT_PERSISTED",
+                "expires_at_unix":1500,
+                "external_post_performed":false,
+                "requires_later_user_confirmation":true,
+                "trusted_chat_turn_provenance_attested":false
+            }})),
+            is_error: false,
+        };
+        (input,result)
+    }
+
+    #[test]
+    fn original_oauth_subject_binds_prepare_without_approval_secret() {
+        let store = PluginGatewayRuntime::default();
+        let auth = managed("ruoshui", "original-client");
+        let binding = observation();
+        let (input,result) = prepared();
+        store.remember_ruoshui_comment_prepare_at(
+            Some(&auth), &binding, &input, &result, 1000,
+        );
+        let project = binding.project.as_ref().unwrap();
+        let owner = store.require_ruoshui_comment_prepare_owner_at(
+            &auth, &binding, project, &"a".repeat(32), 1001,
+        ).unwrap();
+        assert_eq!(owner.user_id, "ruoshui");
+        assert_eq!(owner.document_token, "doxcnRuoshuiOriginalDoc");
+        assert_eq!(owner.comment_sha256, format!("{:x}", Sha256::digest(
+            input["comment_text"].as_str().unwrap().as_bytes()
+        )));
+        assert_eq!(owner.expires_at_unix, 1500);
+        assert!(!format!("{owner:?}").contains("SECRET_NOT_PERSISTED"));
+        assert!(store.require_ruoshui_comment_prepare_owner_at(
+            &auth, &binding, project, &"a".repeat(32), 1500,
+        ).is_err());
+    }
+
+    #[test]
+    fn cross_subject_client_project_runner_and_missing_record_are_denied() {
+        let store = PluginGatewayRuntime::default();
+        let auth = managed("ruoshui", "original-client");
+        let binding = observation();
+        let project = binding.project.as_ref().unwrap();
+        let (input,result) = prepared();
+        assert!(store.require_ruoshui_comment_prepare_owner_at(
+            &auth, &binding, project, &"a".repeat(32), 1000,
+        ).is_err());
+        store.remember_ruoshui_comment_prepare_at(Some(&auth), &binding, &input, &result, 1000);
+        for (user,client) in [("other-user","original-client"),("ruoshui","other-client")] {
+            assert!(store.require_ruoshui_comment_prepare_owner_at(
+                &managed(user,client), &binding, project, &"a".repeat(32), 1001,
+            ).is_err());
+        }
+        let mut other = binding.clone();
+        other.runner_instance_id = "other-runner".into();
+        assert!(store.require_ruoshui_comment_prepare_owner_at(
+            &auth, &other, project, &"a".repeat(32), 1001,
+        ).is_err());
+        let mut changed_project = project.clone();
+        changed_project.target.root_fingerprint = "other-root".into();
+        assert!(store.require_ruoshui_comment_prepare_owner_at(
+            &auth, &binding, &changed_project, &"a".repeat(32), 1001,
+        ).is_err());
+        assert!(store.require_ruoshui_comment_prepare_owner_at(
+            &auth, &binding, project, &"b".repeat(32), 1001,
+        ).is_err());
+    }
+
+    #[test]
+    fn model_arguments_and_unverified_native_results_cannot_create_owner() {
+        let store = PluginGatewayRuntime::default();
+        let auth = managed("ruoshui", "original-client");
+        let binding = observation();
+        let (input, mut result) = prepared();
+        result.structured_content.as_mut().unwrap()["result"]["comment_sha256"] =
+            Value::String("0".repeat(64));
+        store.remember_ruoshui_comment_prepare_at(Some(&auth), &binding, &input, &result, 1000);
+        assert!(store.require_ruoshui_comment_prepare_owner_at(
+            &auth, &binding, binding.project.as_ref().unwrap(), &"a".repeat(32), 1000,
+        ).is_err());
+        let (_, mut ok) = prepared();
+        ok.structured_content.as_mut().unwrap()["result"]["trusted_chat_turn_provenance_attested"] =
+            Value::Bool(true);
+        store.remember_ruoshui_comment_prepare_at(Some(&auth), &binding, &input, &ok, 1000);
+        assert!(store.require_ruoshui_comment_prepare_owner_at(
+            &auth, &binding, binding.project.as_ref().unwrap(), &"a".repeat(32), 1000,
+        ).is_err());
+        let (_,ok) = prepared();
+        let token = AuthContext::new(crate::auth::AuthKind::ApiToken);
+        store.remember_ruoshui_comment_prepare_at(Some(&token), &binding, &input, &ok, 1000);
+        assert!(store.require_ruoshui_comment_prepare_owner_at(
+            &auth, &binding, binding.project.as_ref().unwrap(), &"a".repeat(32), 1000,
+        ).is_err());
+        store.remember_ruoshui_comment_prepare_at(None, &binding, &input, &ok, 1000);
+        assert!(store.require_ruoshui_comment_prepare_owner_at(
+            &auth, &binding, binding.project.as_ref().unwrap(), &"a".repeat(32), 1000,
+        ).is_err());
     }
 }
