@@ -124,9 +124,9 @@ fn ruoshui_prepared_owner_from_result(
     let requested_comment = input.get("comment_text")?.as_str()?;
     if requested_comment.trim().is_empty()
         || requested_comment.chars().count() > 3000
-        || !requested_document.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
-        })
+        || !requested_document
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
         || !(8..=128).contains(&requested_document.len())
     {
         return None;
@@ -145,7 +145,10 @@ fn ruoshui_prepared_owner_from_result(
     if claim.get("state")?.as_str()? != "DOCX_COMMENT_PREVIEW_ONLY"
         || claim.get("external_post_performed")?.as_bool()? != false
         || claim.get("requires_later_user_confirmation")?.as_bool()? != true
-        || claim.get("trusted_chat_turn_provenance_attested")?.as_bool()? != false
+        || claim
+            .get("trusted_chat_turn_provenance_attested")?
+            .as_bool()?
+            != false
         || claim.get("document_token")?.as_str()? != requested_document
     {
         return None;
@@ -196,18 +199,17 @@ impl PluginGatewayRuntime {
         {
             return;
         }
-        let Some((pid, owner)) = auth.and_then(|a| {
-            ruoshui_prepared_owner_from_result(a, binding, input, result, now)
-        }) else {
+        let Some((pid, owner)) =
+            auth.and_then(|a| ruoshui_prepared_owner_from_result(a, binding, input, result, now))
+        else {
             return;
         };
-        let mut pending = self.ruoshui_comment_prepare_owners
+        let mut pending = self
+            .ruoshui_comment_prepare_owners
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         pending.retain(|_, record| record.expires_at_unix > now);
-        if pending.len() >= RUOSHUI_COMMENT_PREPARED_MAX_PENDING
-            || pending.contains_key(&pid)
-        {
+        if pending.len() >= RUOSHUI_COMMENT_PREPARED_MAX_PENDING || pending.contains_key(&pid) {
             return;
         }
         pending.insert(pid, owner);
@@ -221,12 +223,15 @@ impl PluginGatewayRuntime {
         preview_id: &str,
         now: u64,
     ) -> Result<RuoshuiCommentPrepareOwner, GatewayError> {
-        let denied = || GatewayError::local(
-            "ruoshui_comment_preview_subject_unverified",
-            "No same-subject, same-Project authenticated original prepare record exists",
-        );
+        let denied = || {
+            GatewayError::local(
+                "ruoshui_comment_preview_subject_unverified",
+                "No same-subject, same-Project authenticated original prepare record exists",
+            )
+        };
         let (user, client) = auth.managed_oauth_window_identity().ok_or_else(denied)?;
-        let pending = self.ruoshui_comment_prepare_owners
+        let pending = self
+            .ruoshui_comment_prepare_owners
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let owner = pending.get(preview_id).ok_or_else(denied)?;
@@ -1675,13 +1680,15 @@ pub(crate) async fn read_ruoshui_comment_preview_private(
     // A 128-bit preview ID is an identifier, not a user/tenant capability.
     // This Server-side correlation must exist before any Runner/ledger read.
     // No caller-supplied subject or OAuth claim may create it.
-    let owner = runtime.plugin_gateway.require_ruoshui_comment_prepare_owner_at(
-        auth,
-        &binding,
-        &current_project,
-        preview_id,
-        ruoshui_now_seconds(),
-    )?;
+    let owner = runtime
+        .plugin_gateway
+        .require_ruoshui_comment_prepare_owner_at(
+            auth,
+            &binding,
+            &current_project,
+            preview_id,
+            ruoshui_now_seconds(),
+        )?;
     let request = PluginGatewayRequest::RuoshuiCommentPreviewRead {
         provider_id: binding.provider_id,
         provider_instance_id: binding.provider_instance_id,
@@ -3508,7 +3515,7 @@ mod ruoshui_comment_prepare_subject_isolation_tests {
             }})),
             is_error: false,
         };
-        (input,result)
+        (input, result)
     }
 
     #[test]
@@ -3516,24 +3523,38 @@ mod ruoshui_comment_prepare_subject_isolation_tests {
         let store = PluginGatewayRuntime::default();
         let auth = managed("ruoshui", "original-client");
         let binding = observation();
-        let (input,result) = prepared();
-        store.remember_ruoshui_comment_prepare_at(
-            Some(&auth), &binding, &input, &result, 1000,
-        );
+        let (input, result) = prepared();
+        store.remember_ruoshui_comment_prepare_at(Some(&auth), &binding, &input, &result, 1000);
         let project = binding.project.as_ref().unwrap();
-        let owner = store.require_ruoshui_comment_prepare_owner_at(
-            &auth, &binding, project, &"a".repeat(32), 1001,
-        ).unwrap();
+        let owner = store
+            .require_ruoshui_comment_prepare_owner_at(
+                &auth,
+                &binding,
+                project,
+                &"a".repeat(32),
+                1001,
+            )
+            .unwrap();
         assert_eq!(owner.user_id, "ruoshui");
         assert_eq!(owner.document_token, "doxcnRuoshuiOriginalDoc");
-        assert_eq!(owner.comment_sha256, format!("{:x}", Sha256::digest(
-            input["comment_text"].as_str().unwrap().as_bytes()
-        )));
+        assert_eq!(
+            owner.comment_sha256,
+            format!(
+                "{:x}",
+                Sha256::digest(input["comment_text"].as_str().unwrap().as_bytes())
+            )
+        );
         assert_eq!(owner.expires_at_unix, 1500);
         assert!(!format!("{owner:?}").contains("SECRET_NOT_PERSISTED"));
-        assert!(store.require_ruoshui_comment_prepare_owner_at(
-            &auth, &binding, project, &"a".repeat(32), 1500,
-        ).is_err());
+        assert!(store
+            .require_ruoshui_comment_prepare_owner_at(
+                &auth,
+                &binding,
+                project,
+                &"a".repeat(32),
+                1500,
+            )
+            .is_err());
     }
 
     #[test]
@@ -3542,29 +3563,64 @@ mod ruoshui_comment_prepare_subject_isolation_tests {
         let auth = managed("ruoshui", "original-client");
         let binding = observation();
         let project = binding.project.as_ref().unwrap();
-        let (input,result) = prepared();
-        assert!(store.require_ruoshui_comment_prepare_owner_at(
-            &auth, &binding, project, &"a".repeat(32), 1000,
-        ).is_err());
+        let (input, result) = prepared();
+        assert!(store
+            .require_ruoshui_comment_prepare_owner_at(
+                &auth,
+                &binding,
+                project,
+                &"a".repeat(32),
+                1000,
+            )
+            .is_err());
         store.remember_ruoshui_comment_prepare_at(Some(&auth), &binding, &input, &result, 1000);
-        for (user,client) in [("other-user","original-client"),("ruoshui","other-client")] {
-            assert!(store.require_ruoshui_comment_prepare_owner_at(
-                &managed(user,client), &binding, project, &"a".repeat(32), 1001,
-            ).is_err());
+        for (user, client) in [
+            ("other-user", "original-client"),
+            ("ruoshui", "other-client"),
+        ] {
+            assert!(store
+                .require_ruoshui_comment_prepare_owner_at(
+                    &managed(user, client),
+                    &binding,
+                    project,
+                    &"a".repeat(32),
+                    1001,
+                )
+                .is_err());
         }
         let mut other = binding.clone();
         other.runner_instance_id = "other-runner".into();
-        assert!(store.require_ruoshui_comment_prepare_owner_at(
-            &auth, &other, project, &"a".repeat(32), 1001,
-        ).is_err());
+        assert!(
+            store
+                .require_ruoshui_comment_prepare_owner_at(
+                    &auth,
+                    &other,
+                    project,
+                    &"a".repeat(32),
+                    1001,
+                )
+                .is_err()
+        );
         let mut changed_project = project.clone();
         changed_project.target.root_fingerprint = "other-root".into();
-        assert!(store.require_ruoshui_comment_prepare_owner_at(
-            &auth, &binding, &changed_project, &"a".repeat(32), 1001,
-        ).is_err());
-        assert!(store.require_ruoshui_comment_prepare_owner_at(
-            &auth, &binding, project, &"b".repeat(32), 1001,
-        ).is_err());
+        assert!(store
+            .require_ruoshui_comment_prepare_owner_at(
+                &auth,
+                &binding,
+                &changed_project,
+                &"a".repeat(32),
+                1001,
+            )
+            .is_err());
+        assert!(store
+            .require_ruoshui_comment_prepare_owner_at(
+                &auth,
+                &binding,
+                project,
+                &"b".repeat(32),
+                1001,
+            )
+            .is_err());
     }
 
     #[test]
@@ -3576,25 +3632,49 @@ mod ruoshui_comment_prepare_subject_isolation_tests {
         result.structured_content.as_mut().unwrap()["result"]["comment_sha256"] =
             Value::String("0".repeat(64));
         store.remember_ruoshui_comment_prepare_at(Some(&auth), &binding, &input, &result, 1000);
-        assert!(store.require_ruoshui_comment_prepare_owner_at(
-            &auth, &binding, binding.project.as_ref().unwrap(), &"a".repeat(32), 1000,
-        ).is_err());
+        assert!(store
+            .require_ruoshui_comment_prepare_owner_at(
+                &auth,
+                &binding,
+                binding.project.as_ref().unwrap(),
+                &"a".repeat(32),
+                1000,
+            )
+            .is_err());
         let (_, mut ok) = prepared();
-        ok.structured_content.as_mut().unwrap()["result"]["trusted_chat_turn_provenance_attested"] =
-            Value::Bool(true);
+        ok.structured_content.as_mut().unwrap()["result"]
+            ["trusted_chat_turn_provenance_attested"] = Value::Bool(true);
         store.remember_ruoshui_comment_prepare_at(Some(&auth), &binding, &input, &ok, 1000);
-        assert!(store.require_ruoshui_comment_prepare_owner_at(
-            &auth, &binding, binding.project.as_ref().unwrap(), &"a".repeat(32), 1000,
-        ).is_err());
-        let (_,ok) = prepared();
+        assert!(store
+            .require_ruoshui_comment_prepare_owner_at(
+                &auth,
+                &binding,
+                binding.project.as_ref().unwrap(),
+                &"a".repeat(32),
+                1000,
+            )
+            .is_err());
+        let (_, ok) = prepared();
         let token = AuthContext::new(crate::auth::AuthKind::ApiToken);
         store.remember_ruoshui_comment_prepare_at(Some(&token), &binding, &input, &ok, 1000);
-        assert!(store.require_ruoshui_comment_prepare_owner_at(
-            &auth, &binding, binding.project.as_ref().unwrap(), &"a".repeat(32), 1000,
-        ).is_err());
+        assert!(store
+            .require_ruoshui_comment_prepare_owner_at(
+                &auth,
+                &binding,
+                binding.project.as_ref().unwrap(),
+                &"a".repeat(32),
+                1000,
+            )
+            .is_err());
         store.remember_ruoshui_comment_prepare_at(None, &binding, &input, &ok, 1000);
-        assert!(store.require_ruoshui_comment_prepare_owner_at(
-            &auth, &binding, binding.project.as_ref().unwrap(), &"a".repeat(32), 1000,
-        ).is_err());
+        assert!(store
+            .require_ruoshui_comment_prepare_owner_at(
+                &auth,
+                &binding,
+                binding.project.as_ref().unwrap(),
+                &"a".repeat(32),
+                1000,
+            )
+            .is_err());
     }
 }
