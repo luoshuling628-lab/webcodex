@@ -2813,3 +2813,159 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod ruoshui_comment_form_state_tests {
+    use super::*;
+
+    fn scope() -> RuoshuiCommentFormScope {
+        RuoshuiCommentFormScope {
+            authenticated_user_id: "ruoshui-verified-oauth-user".into(),
+            authenticated_oauth_client_id: "chatgpt-client-bound".into(),
+            project: "agent:ruoshui:ruoshui-ai-os".into(),
+            binding_id: "wc_pbind_abcd1234".into(),
+            runner_client_id: "ruoshui-independent-canary".into(),
+            preview_id: "1".repeat(32),
+            original_comment_sha256: "2".repeat(64),
+            sealed_runtime_id: "RUNTIME-20261212-999".into(),
+            sealed_bundle_sha: "3".repeat(40),
+            exact_39_source_sha: "4".repeat(40),
+        }
+    }
+
+    #[test]
+    fn state_is_one_time_and_a_form_accept_never_grants_write_authority() {
+        let store = PluginGatewayRuntime::default();
+        let s = scope();
+        let token = store.issue_ruoshui_comment_form_state_at(&s, 1000).unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, true, 1001),
+            Ok(RuoshuiCommentFormTransportOutcome::AcceptedButNotAuthorized)
+        );
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, true, 1002),
+            Err("RUOSHUI_COMMENT_FORM_MISSING_OR_REPLAYED")
+        );
+    }
+
+    #[test]
+    fn decline_is_single_use_and_not_a_permission() {
+        let store = PluginGatewayRuntime::default();
+        let s = scope();
+        let token = store.issue_ruoshui_comment_form_state_at(&s, 1000).unwrap();
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, false, 1001),
+            Ok(RuoshuiCommentFormTransportOutcome::DeclinedOrCancelled)
+        );
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, true, 1002),
+            Err("RUOSHUI_COMMENT_FORM_MISSING_OR_REPLAYED")
+        );
+    }
+
+    #[test]
+    fn wrong_identity_runner_preview_runtime_and_source_are_denied_without_consumption() {
+        let store = PluginGatewayRuntime::default();
+        let s = scope();
+        let token = store.issue_ruoshui_comment_form_state_at(&s, 1000).unwrap();
+        let mut wrong = s.clone();
+        wrong.authenticated_user_id = "different-user".into();
+        assert!(store.consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001).is_err());
+        wrong = s.clone();
+        wrong.authenticated_oauth_client_id = "different-client".into();
+        assert!(store.consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001).is_err());
+        wrong = s.clone();
+        wrong.project = "agent:other:cross-identity".into();
+        assert!(store.consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001).is_err());
+        wrong = s.clone();
+        wrong.runner_client_id = "other-runner".into();
+        assert!(store.consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001).is_err());
+        wrong = s.clone();
+        wrong.binding_id = "wc_pbind_different".into();
+        assert!(store.consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001).is_err());
+        wrong = s.clone();
+        wrong.preview_id = "e".repeat(32);
+        assert!(store.consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001).is_err());
+        wrong = s.clone();
+        wrong.original_comment_sha256 = "e".repeat(64);
+        assert!(store.consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001).is_err());
+        wrong = s.clone();
+        wrong.sealed_runtime_id = "RUNTIME-20261212-001".into();
+        assert!(store.consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001).is_err());
+        wrong = s.clone();
+        wrong.sealed_bundle_sha = "e".repeat(40);
+        assert!(store.consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001).is_err());
+        wrong = s.clone();
+        wrong.exact_39_source_sha = "e".repeat(40);
+        assert!(store.consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001).is_err());
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, true, 1001),
+            Ok(RuoshuiCommentFormTransportOutcome::AcceptedButNotAuthorized)
+        );
+    }
+
+    #[test]
+    fn expired_unknown_and_restarted_state_fail_closed() {
+        let store = PluginGatewayRuntime::default();
+        let s = scope();
+        let token = store.issue_ruoshui_comment_form_state_at(&s, 1000).unwrap();
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, true, 1180),
+            Err("RUOSHUI_COMMENT_FORM_EXPIRED_OR_SCOPE_CHANGED")
+        );
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&"f".repeat(64), &s, true, 1001),
+            Err("RUOSHUI_COMMENT_FORM_MISSING_OR_REPLAYED")
+        );
+        let after_restart = PluginGatewayRuntime::default();
+        assert_eq!(
+            after_restart.consume_ruoshui_comment_form_state_at(&token, &s, true, 1001),
+            Err("RUOSHUI_COMMENT_FORM_MISSING_OR_REPLAYED")
+        );
+    }
+
+    #[test]
+    fn one_pending_approval_per_project_preview_and_bounded_capacity() {
+        let store = PluginGatewayRuntime::default();
+        let s = scope();
+        store.issue_ruoshui_comment_form_state_at(&s, 1000).unwrap();
+        assert_eq!(
+            store.issue_ruoshui_comment_form_state_at(&s, 1001),
+            Err("RUOSHUI_COMMENT_FORM_DUPLICATE_OR_FULL")
+        );
+        for index in 1..RUOSHUI_COMMENT_FORM_MAX_PENDING {
+            let mut next = s.clone();
+            next.preview_id = format!("{:032x}", index);
+            store.issue_ruoshui_comment_form_state_at(&next, 1001).unwrap();
+        }
+        let mut next = s.clone();
+        next.preview_id = "f".repeat(32);
+        assert_eq!(
+            store.issue_ruoshui_comment_form_state_at(&next, 1002),
+            Err("RUOSHUI_COMMENT_FORM_DUPLICATE_OR_FULL")
+        );
+        assert!(store.issue_ruoshui_comment_form_state_at(&next, 1181).is_ok());
+    }
+
+    #[test]
+    fn malformed_host_preview_or_source_scope_fails_before_issue() {
+        let store = PluginGatewayRuntime::default();
+        let mut s = scope();
+        s.preview_id = "../other-identity".into();
+        assert_eq!(
+            store.issue_ruoshui_comment_form_state_at(&s, 1000),
+            Err("RUOSHUI_COMMENT_FORM_SCOPE_UNVERIFIED")
+        );
+        s = scope();
+        s.original_comment_sha256 = "not-verified".into();
+        assert!(store.issue_ruoshui_comment_form_state_at(&s, 1000).is_err());
+        s = scope();
+        s.sealed_bundle_sha = "Z".repeat(40);
+        assert!(store.issue_ruoshui_comment_form_state_at(&s, 1000).is_err());
+        s = scope();
+        s.binding_id.clear();
+        assert!(store.issue_ruoshui_comment_form_state_at(&s, 1000).is_err());
+    }
+}
