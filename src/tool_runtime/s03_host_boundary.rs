@@ -325,7 +325,6 @@ pub(crate) fn correlate_host_owned_s03_stage(
     {
         return Err("S03_HOST_COMPLETE_MODEL_OUTPUT_DIGEST_MISMATCH");
     }
-    validate_s03_model_output_contract(intent.stage, &intent.source_sha256, text)?;
     match intent.stage {
         HostModelEventKind::S03TopicExecution => {
             if intent.topic_parent_receipt_ref.is_some()
@@ -350,6 +349,7 @@ pub(crate) fn correlate_host_owned_s03_stage(
             return Err("S03_HOST_STAGE_KIND_NOT_ADMITTED")
         }
     }
+    validate_s03_model_output_contract(intent.stage, &intent.source_sha256, text)?;
     Ok(ServerObservedModelTerminal {
         kind: intent.stage,
         phase: "candidate".into(),
