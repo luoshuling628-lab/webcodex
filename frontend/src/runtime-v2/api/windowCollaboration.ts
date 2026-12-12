@@ -36,6 +36,12 @@ export type WindowCollaborationTranscript = {
   next_before?: string | null;
   history_scope?: string;
 };
+export type RuoshuiBitableOperatorApproval = {
+  preview_id: string;
+  approval_code: string;
+  preview_sha256: string;
+};
+
 export type WindowCollaborationPost = {
   client_window_key: string;
   message: string;
@@ -44,6 +50,7 @@ export type WindowCollaborationPost = {
   kind: WindowCollaborationKind;
   priority: WindowCollaborationPriority;
   requires_ack: boolean;
+  ruoshui_bitable_approval?: RuoshuiBitableOperatorApproval;
 };
 export type WindowCollaborationPostResult = {
   message_id?: string;

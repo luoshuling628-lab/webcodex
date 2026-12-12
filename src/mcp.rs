@@ -1558,6 +1558,61 @@ async fn handle_mcp_request_for_surface(
             .await;
         }
         "tools/call" => {
+            // Protocol-level negative gate for an actual SERVER-OBSERVED
+            // Feishu comment commit binding, never inferred from model args.
+            // Only the original Plugin gateway can independently authorize
+            // source/Runtime/user provenance. This preflight never does so.
+            if request.params.get("name").and_then(Value::as_str)
+                == Some(crate::plugin_gateway::PLUGIN_TOOL_NAME)
+                && request
+                    .params
+                    .pointer("/arguments/action")
+                    .and_then(Value::as_str)
+                    == Some("call")
+                && request
+                    .params
+                    .pointer("/arguments/binding")
+                    .and_then(Value::as_str)
+                    .is_some_and(|binding| {
+                        crate::plugin_gateway::is_ruoshui_unadmitted_comment_commit_binding(
+                            runtime, binding,
+                        )
+                    })
+            {
+                // MRTR responses inside an ordinary model tool-argument object
+                // are never an authenticated client protocol continuation.
+                let supplied_argument_response = request
+                    .params
+                    .pointer("/arguments/arguments/inputResponses")
+                    .is_some()
+                    || request
+                        .params
+                        .pointer("/arguments/arguments/requestState")
+                        .is_some();
+                if supplied_argument_response {
+                    return McpOutcome::BadRequest(rpc_error(
+                        id, -32602,
+                        "UNTRUSTED_FEISHU_COMMENT_FORM_RESUME: model arguments are not a client elicitation response",
+                    ));
+                }
+                if request.params.get("inputResponses").is_some()
+                    || request.params.get("requestState").is_some()
+                {
+                    if !stateless_2026
+                        || !protocol::ruoshui_openai_form_mrtr_advertised(&request.params)
+                        || protocol::ruoshui_form_response_shape(&request.params, "confirm_comment")
+                            != protocol::RuoshuiFormResponseShape::AcceptedUnverified
+                    {
+                        return McpOutcome::BadRequest(rpc_error(
+                            id, -32602,
+                            "UNTRUSTED_FEISHU_COMMENT_FORM_RESUME: unavailable, invalid, refused or unverified protocol continuation",
+                        ));
+                    }
+                    // A schema-valid accept is STILL UNVERIFIED. The original
+                    // Host action provenance gate remains mandatory and
+                    // currently rejects this write before any Feishu POST.
+                }
+            }
             return tools::handle_call(
                 runtime,
                 request.params,

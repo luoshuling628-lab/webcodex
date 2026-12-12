@@ -16,11 +16,17 @@ use crate::tool_runtime::specialized::{
     SpecializedGovernanceDenial, SpecializedOperationPolicy, SpecializedSource,
 };
 use crate::tool_runtime::{PluginToolCall, ToolResult, ToolRuntime};
-use serde::Serialize;
+use base64::{
+    engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
+use ring::signature::Ed25519KeyPair;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use webcodex_tool_contracts::PluginToolAction;
 
 pub(crate) const PLUGIN_TOOL_NAME: &str = "plugin_tool";
@@ -51,6 +57,392 @@ struct BindingStore {
 #[derive(Default)]
 pub(crate) struct PluginGatewayRuntime {
     bindings: Mutex<BindingStore>,
+    // Server-only and volatile: a restart drops approvals rather than replaying
+    // stale user decisions. The existing Owner persists effect/UNKNOWN receipts.
+    ruoshui_operator_approvals: Mutex<HashMap<String, RuoshuiOperatorApproval>>,
+    // Volatile server-owned MRTR form state; never a Feishu write grant.
+    ruoshui_comment_form_states: Mutex<HashMap<String, RuoshuiCommentFormState>>,
+}
+
+const RUOSHUI_APPROVAL_TTL_SECONDS: u64 = 900;
+const RUOSHUI_APPROVAL_MAX_PENDING: usize = 128;
+const RUOSHUI_APPROVER_ENV: &str = "WEBCODEX_RUOSHUI_OPERATOR_USER_ID";
+const RUOSHUI_PROJECTS_ENV: &str = "WEBCODEX_RUOSHUI_APPROVED_PROJECT_IDS";
+// Never expose this server-only secret to Runner, Native Plugin or model args.
+const RUOSHUI_ED25519_KEY_ENV: &str = "WEBCODEX_RUOSHUI_HOST_APPROVAL_PKCS8_B64";
+
+#[derive(Debug, Clone)]
+struct RuoshuiOperatorApproval {
+    project: String,
+    client_id: String,
+    plan_sha256: String,
+    code_hash: [u8; 32],
+    expires_at: u64,
+}
+
+// Source-only Host MRTR issuance/resume state. Do not translate a client
+// form 'accept' into the trusted original ChatGPT action provenance receipt.
+// All scope fields must originate from independently verified Host/Owner
+// readbacks, never from ordinary model arguments.
+const RUOSHUI_COMMENT_FORM_TTL_SECONDS: u64 = 180;
+const RUOSHUI_COMMENT_FORM_MAX_PENDING: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuoshuiCommentFormScope {
+    authenticated_user_id: String,
+    authenticated_oauth_client_id: String,
+    project: String,
+    binding_id: String,
+    runner_client_id: String,
+    preview_id: String,
+    original_comment_sha256: String,
+    sealed_runtime_id: String,
+    sealed_bundle_sha: String,
+    exact_39_source_sha: String,
+}
+
+impl RuoshuiCommentFormScope {
+    fn shape_valid(&self) -> bool {
+        let is_lower_hex = |value: &str, len: usize| -> bool {
+            value.len() == len
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        };
+        [
+            &self.authenticated_user_id,
+            &self.authenticated_oauth_client_id,
+            &self.project,
+            &self.runner_client_id,
+        ]
+        .iter()
+        .all(|value| !value.is_empty() && value.len() <= 256)
+            && self.binding_id.starts_with("wc_pbind_")
+            && self.binding_id.len() <= 96
+            && is_lower_hex(&self.preview_id, 32)
+            && is_lower_hex(&self.original_comment_sha256, 64)
+            && self.sealed_runtime_id.starts_with("RUNTIME-")
+            && self.sealed_runtime_id.len() == 20
+            && is_lower_hex(&self.sealed_bundle_sha, 40)
+            && is_lower_hex(&self.exact_39_source_sha, 40)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RuoshuiCommentFormState {
+    scope: RuoshuiCommentFormScope,
+    issued_at: u64,
+    expires_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuoshuiCommentFormTransportOutcome {
+    /// Validly shaped client form answer only; NEVER an authorization.
+    AcceptedButNotAuthorized,
+    DeclinedOrCancelled,
+}
+
+impl PluginGatewayRuntime {
+    /// Mint the requestState only after the trusted Host independently
+    /// resolves exact project/Runner/binding, a read-back original comment
+    /// preview, and a current ACTIVE SEALED exact 39-source Runtime.
+    /// This source-only candidate has NO such live Host adapters yet.
+    fn issue_ruoshui_comment_form_state_at(
+        &self,
+        scope: &RuoshuiCommentFormScope,
+        now: u64,
+    ) -> Result<String, &'static str> {
+        if !scope.shape_valid() {
+            return Err("RUOSHUI_COMMENT_FORM_SCOPE_UNVERIFIED");
+        }
+        let mut pending = self
+            .ruoshui_comment_form_states
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        pending.retain(|_, item| item.expires_at > now);
+        if pending.len() >= RUOSHUI_COMMENT_FORM_MAX_PENDING
+            || pending.values().any(|item| {
+                item.scope.project == scope.project && item.scope.preview_id == scope.preview_id
+            })
+        {
+            return Err("RUOSHUI_COMMENT_FORM_DUPLICATE_OR_FULL");
+        }
+        let request_state = loop {
+            let token = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            if !pending.contains_key(&token) {
+                break token;
+            }
+        };
+        pending.insert(
+            request_state.clone(),
+            RuoshuiCommentFormState {
+                scope: scope.clone(),
+                issued_at: now,
+                expires_at: now.saturating_add(RUOSHUI_COMMENT_FORM_TTL_SECONDS),
+            },
+        );
+        Ok(request_state)
+    }
+
+    /// Atomically consume the one-time state even for a decline. A valid
+    /// `accept` remains an UNVERIFIED CLIENT RESPONSE: the original trusted
+    /// Host user-action signature, Runtime gate and Python Owner must still
+    /// independently prove authority before any Feishu write.
+    fn consume_ruoshui_comment_form_state_at(
+        &self,
+        request_state: &str,
+        scope: &RuoshuiCommentFormScope,
+        accepted: bool,
+        now: u64,
+    ) -> Result<RuoshuiCommentFormTransportOutcome, &'static str> {
+        let mut pending = self
+            .ruoshui_comment_form_states
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(record) = pending.get(request_state) else {
+            return Err("RUOSHUI_COMMENT_FORM_MISSING_OR_REPLAYED");
+        };
+        if now < record.issued_at
+            || record.expires_at <= now
+            || !scope.shape_valid()
+            || record.scope != *scope
+        {
+            return Err("RUOSHUI_COMMENT_FORM_EXPIRED_OR_SCOPE_CHANGED");
+        }
+        pending.remove(request_state);
+        Ok(if accepted {
+            RuoshuiCommentFormTransportOutcome::AcceptedButNotAuthorized
+        } else {
+            RuoshuiCommentFormTransportOutcome::DeclinedOrCancelled
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RuoshuiBitableApprovalInput {
+    pub(crate) preview_id: String,
+    pub(crate) approval_code: String,
+    pub(crate) preview_sha256: String,
+}
+
+fn ruoshui_confirmation_shape(value: &RuoshuiBitableApprovalInput) -> bool {
+    value.preview_id.len() == 32
+        && value
+            .preview_id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && value.preview_sha256.len() == 64
+        && value
+            .preview_sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && value.approval_code.len() == 8
+        && value
+            .approval_code
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'2'..=b'9'))
+}
+
+fn ruoshui_code_hash(preview_id: &str, approval_code: &str, preview_sha256: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"ruoshui.generic-bitable.host-operator-confirm.v1\0");
+    for part in [preview_id, approval_code, preview_sha256] {
+        digest.update((part.len() as u32).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    digest.finalize().into()
+}
+
+fn ruoshui_now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl PluginGatewayRuntime {
+    /// Verify an authenticated operator's exact Project/Runner/plan before
+    /// creating even an audit message. A failed enrollment must not leave a
+    /// misleading durable "approved" operator message behind.
+    pub(crate) fn check_ruoshui_operator_approval(
+        &self,
+        auth: &AuthContext,
+        project: &str,
+        expected_client_id: &str,
+        input: &RuoshuiBitableApprovalInput,
+    ) -> Result<(), &'static str> {
+        let (user_id, _oauth_client_id) = auth
+            .managed_oauth_window_identity()
+            .ok_or("ruoshui_managed_operator_oauth_required")?;
+        let configured_user = std::env::var(RUOSHUI_APPROVER_ENV)
+            .map_err(|_| "ruoshui_operator_identity_not_enrolled")?;
+        if configured_user.is_empty() || user_id != configured_user {
+            return Err("ruoshui_operator_identity_not_enrolled");
+        }
+        // A shared account may host other Identities. Even an authenticated
+        // Ruoshui operator cannot endorse an arbitrary other Project.
+        let allowed_projects =
+            std::env::var(RUOSHUI_PROJECTS_ENV).map_err(|_| "ruoshui_project_not_enrolled")?;
+        if !allowed_projects
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .any(|p| p == project)
+        {
+            return Err("ruoshui_project_not_enrolled");
+        }
+        if !auth.has_scope(SCOPE_PLUGIN_INVOKE)
+            || !auth.has_scope(crate::auth::SCOPE_PROJECT_WRITE)
+            || expected_client_id.trim().is_empty()
+            || project.trim().is_empty()
+            || !ruoshui_confirmation_shape(input)
+        {
+            return Err("ruoshui_exact_operator_approval_invalid");
+        }
+        Ok(())
+    }
+
+    /// An operator click must pass the same checks again immediately before
+    /// the Server stores its one-shot proof. No model-facing ingress exists.
+    pub(crate) fn record_ruoshui_operator_approval(
+        &self,
+        auth: &AuthContext,
+        project: &str,
+        expected_client_id: &str,
+        input: &RuoshuiBitableApprovalInput,
+    ) -> Result<(), &'static str> {
+        self.check_ruoshui_operator_approval(auth, project, expected_client_id, input)?;
+        self.record_ruoshui_operator_approval_at(
+            project,
+            expected_client_id,
+            input,
+            ruoshui_now_seconds(),
+        )
+    }
+
+    fn record_ruoshui_operator_approval_at(
+        &self,
+        project: &str,
+        client_id: &str,
+        input: &RuoshuiBitableApprovalInput,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        if project.is_empty() || client_id.is_empty() || !ruoshui_confirmation_shape(input) {
+            return Err("ruoshui_exact_operator_approval_invalid");
+        }
+        let mut approvals = self
+            .ruoshui_operator_approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        approvals.retain(|_, item| item.expires_at > now);
+        if approvals.contains_key(&input.preview_id)
+            || approvals.len() >= RUOSHUI_APPROVAL_MAX_PENDING
+        {
+            return Err("ruoshui_approval_duplicate_or_capacity_reached");
+        }
+        approvals.insert(
+            input.preview_id.clone(),
+            RuoshuiOperatorApproval {
+                project: project.to_owned(),
+                client_id: client_id.to_owned(),
+                plan_sha256: input.preview_sha256.clone(),
+                code_hash: ruoshui_code_hash(
+                    &input.preview_id,
+                    &input.approval_code,
+                    &input.preview_sha256,
+                ),
+                expires_at: now.saturating_add(RUOSHUI_APPROVAL_TTL_SECONDS),
+            },
+        );
+        Ok(())
+    }
+
+    /// Reserve before dispatch, fail closed after restart and on replay.
+    /// This only proves a *WebCodex* managed OAuth operator confirmation,
+    /// not a native ChatGPT user message or full Python Owner provenance.
+    fn take_ruoshui_operator_approval(
+        &self,
+        project: &str,
+        client_id: &str,
+        preview_id: &str,
+        approval_code: &str,
+        plan_sha256: &str,
+        now: u64,
+    ) -> Result<u64, GatewayError> {
+        let fail = || {
+            GatewayError::local(
+            "ruoshui_host_user_approval_not_attested",
+            "Generic Bitable commit requires a recent Server-recorded exact Ruoshui operator decision; no effect dispatched",
+        )
+        };
+        let mut approvals = self
+            .ruoshui_operator_approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = approvals.get(preview_id) else {
+            return Err(fail());
+        };
+        let correct = entry.project == project
+            && entry.client_id == client_id
+            && now < entry.expires_at
+            && entry.plan_sha256 == plan_sha256
+            && entry.code_hash == ruoshui_code_hash(preview_id, approval_code, plan_sha256);
+        if !correct {
+            return Err(fail());
+        }
+        // A crash or a downstream UNKNOWN cannot justify a second dispatch.
+        let expires_at = entry.expires_at;
+        approvals.remove(preview_id);
+        Ok(expires_at)
+    }
+}
+
+fn ruoshui_sign_receipt_with_key(
+    binding: &PluginBinding,
+    preview_id: &str,
+    plan_sha256: &str,
+    issued_at: u64,
+    expires_at: u64,
+    key_pkcs8: &[u8],
+) -> Result<Value, GatewayError> {
+    let invalid = || {
+        GatewayError::local(
+            "ruoshui_host_signing_key_not_enrolled",
+            "Cannot attest Ruoshui generic Bitable approval without Server-only Ed25519 key",
+        )
+    };
+    let key = Ed25519KeyPair::from_pkcs8(key_pkcs8).map_err(|_| invalid())?;
+    let Some(project) = binding.project.as_ref() else {
+        return Err(GatewayError::local(
+            "ruoshui_host_project_binding_required",
+            "Exact project required",
+        ));
+    };
+    let claims = json!({
+        "v": 1,
+        "aud": "ruoshui-feishu-generic-owner-v1",
+        "iss": "webcodex-ruoshui-host",
+        "identity": "ruoshui",
+        "provider": "ruoshui-feishu-read",
+        "tool": "commit_feishu_bitable_generic_write",
+        "preview_id": preview_id,
+        "preview_sha256": plan_sha256,
+        "project": project.canonical_id,
+        "runner": binding.client_id,
+        "iat": issued_at,
+        "exp": expires_at.min(issued_at.saturating_add(120)),
+        "nonce": uuid::Uuid::new_v4().to_string(),
+    });
+    // serde_json's deterministic default map ordering matches Python's
+    // sort_keys=True, separators=(",",":") canonical JSON.
+    let bytes = serde_json::to_vec(&claims).map_err(|_| invalid())?;
+    let sig = key.sign(&bytes);
+    Ok(json!({"claims": claims, "sig": URL_SAFE_NO_PAD.encode(sig.as_ref())}))
 }
 
 impl PluginGatewayRuntime {
@@ -729,6 +1121,283 @@ async fn observe_effective_provider_tools(
     Ok((provider, tools))
 }
 
+/// Fail closed at the authenticated Server gateway for the one generic Ruoshui
+/// Bitable *write* operation. A Native Plugin v1 tools/call only transports
+/// model-chosen JSON; it does not carry a server-authenticated Identity namespace
+/// or an independently observed later human approval. A random binding and
+/// projectBound authorization are not substitutes for either proof.
+///
+/// This is deliberately a source-only prevention patch: future Host-owned
+/// approval enrollment must replace this denial with validation of a genuine
+/// non-model-origin, single-use receipt before dispatch. Never add an
+/// allow=true option, model-supplied identity, or self-attesting callback.
+
+fn ruoshui_sign_read_only_host_identity(
+    binding: &PluginBinding,
+    arguments: &Value,
+) -> Result<Option<Value>, GatewayError> {
+    if binding.provider_id != "ruoshui-feishu-read"
+        || !matches!(
+            binding.tool_name.as_str(),
+            "prepare_feishu_bitable_generic_write" | "reconcile_feishu_bitable_generic_write"
+        )
+    {
+        return Ok(None);
+    }
+    let invalid = || {
+        GatewayError::local(
+        "ruoshui_read_host_identity_not_attested",
+        "Generic Feishu GET-only tool requires an enrolled exact Ruoshui Project and Host public-key authority",
+    )
+    };
+    let project = binding.project.as_ref().ok_or_else(invalid)?;
+    let allowed = std::env::var(RUOSHUI_PROJECTS_ENV).map_err(|_| invalid())?;
+    if !allowed
+        .split(',')
+        .map(str::trim)
+        .any(|x| x == project.canonical_id)
+    {
+        return Err(invalid());
+    }
+    if arguments.get("host_read_receipt").is_some() {
+        return Err(GatewayError::local(
+            "ruoshui_model_attestation_injection_denied",
+            "Read-only Host proof cannot be supplied in caller tool arguments",
+        ));
+    }
+    let key_bytes = B64_STANDARD
+        .decode(
+            std::env::var(RUOSHUI_ED25519_KEY_ENV)
+                .map_err(|_| invalid())?
+                .as_bytes(),
+        )
+        .map_err(|_| invalid())?;
+    let key = Ed25519KeyPair::from_pkcs8(&key_bytes).map_err(|_| invalid())?;
+    let issued = ruoshui_now_seconds();
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(arguments).map_err(|_| invalid())?)
+    );
+    let claims = json!({
+        "v": 1, "aud": "ruoshui-feishu-generic-read-v1",
+        "iss": "webcodex-ruoshui-host", "identity": "ruoshui",
+        "provider": "ruoshui-feishu-read",
+        "tool": binding.tool_name,
+        "project": project.canonical_id, "runner": binding.client_id,
+        "request_sha256": fingerprint,
+        "iat": issued, "exp": issued.saturating_add(90),
+        "nonce": uuid::Uuid::new_v4().to_string(),
+    });
+    let bytes = serde_json::to_vec(&claims).map_err(|_| invalid())?;
+    Ok(Some(json!({
+        "claims": claims,
+        "sig": URL_SAFE_NO_PAD.encode(key.sign(&bytes).as_ref()),
+    })))
+}
+
+/// Preflight the *actual* frozen Native Tool input schema before consuming a
+/// one-shot Host operator approval. The future signed receipt is appended by
+/// the Server, not accepted from tool arguments. Runner rechecks this same
+/// schema after dispatch, but discovering a mismatch after consumption loses
+/// the real operator's single-use approval without executing the action.
+fn ruoshui_preflight_generic_signed_receipt_schema(
+    binding: &PluginBinding,
+    arguments: &Value,
+) -> Result<(), GatewayError> {
+    if binding.provider_id != "ruoshui-feishu-read"
+        || binding.tool_name != "commit_feishu_bitable_generic_write"
+    {
+        return Ok(());
+    }
+    if !binding.schema.project_bound {
+        return Err(GatewayError::local(
+            "ruoshui_generic_write_project_bound_schema_required",
+            "Generic Bitable mutation requires a real projectBound Native Tool schema",
+        ));
+    }
+    let project = binding.project.as_ref().ok_or_else(|| {
+        GatewayError::local(
+            "ruoshui_host_project_binding_required",
+            "Exact source-locked Project required before generic Bitable commit",
+        )
+    })?;
+    if arguments.get("host_approval_receipt").is_some() {
+        return Err(GatewayError::local(
+            "ruoshui_model_attestation_injection_denied",
+            "Host approval receipt may never originate in model arguments",
+        ));
+    }
+    // Preserve the original explicit missing-approval denial for incomplete
+    // model arguments; never create or consume a Host approval here.
+    let (Some(preview_id), Some(_approval_code), Some(plan_sha256)) = (
+        arguments.get("preview_id").and_then(Value::as_str),
+        arguments.get("approval_code").and_then(Value::as_str),
+        arguments.get("preview_sha256").and_then(Value::as_str),
+    ) else {
+        return Ok(());
+    };
+    let mut probe = arguments.clone();
+    let Some(fields) = probe.as_object_mut() else {
+        return Err(GatewayError::local(
+            "ruoshui_host_user_approval_not_attested",
+            "Generic write arguments must be a JSON object",
+        ));
+    };
+    let now = ruoshui_now_seconds();
+    // This inert *shape probe* is NEVER signed, transmitted, persisted or
+    // accepted as authority. Actual signing still requires the independent
+    // managed OAuth operator confirmation and Server-private key.
+    fields.insert(
+        "host_approval_receipt".into(),
+        json!({
+            "claims": {
+                "v": 1,
+                "aud": "ruoshui-feishu-generic-owner-v1",
+                "iss": "webcodex-ruoshui-host",
+                "identity": "ruoshui",
+                "provider": "ruoshui-feishu-read",
+                "tool": "commit_feishu_bitable_generic_write",
+                "preview_id": preview_id,
+                "preview_sha256": plan_sha256,
+                "project": project.canonical_id,
+                "runner": binding.client_id,
+                "iat": now,
+                "exp": now.saturating_add(120),
+                "nonce": uuid::Uuid::nil().to_string()
+            },
+            "sig": "A".repeat(86)
+        }),
+    );
+    validate_plugin_input_arguments(&binding.schema.input_schema, &probe).map_err(|_| {
+        GatewayError::local(
+            "ruoshui_host_receipt_schema_not_admitted",
+            "Exact Native Tool schema cannot transport the Server-signed Host approval receipt; no approval consumed or effect dispatched",
+        )
+    })
+}
+
+/// ChatGPT-native action-origin admission. Today the WebCodex MCP gateway
+/// authenticates a transport principal and a Plugin binding, but it has no
+/// independently validated original ChatGPT user-action approval in its
+/// trusted context. The legacy managed Console OAuth click does NOT count.
+/// Fail before consuming even a real Console one-shot approval or reaching
+/// any effectful Native Tool. Existing scoped Feishu tools and GET-only
+/// generic preparation/reconciliation are deliberately unaffected.
+///
+/// Replace this denial only after the original Host Owner can furnish and
+/// verify a real platform-trusted source/permission/runtime/action receipt.
+/// Never infer it from user-supplied tool JSON, projectBound, OAuth scopes,
+/// Window provenance markers or mutable environment flags.
+/// Read-only classification of an opaque binding, never a permission grant.
+/// The original call path still re-resolves Runner/project/permission and
+/// always denies protected Feishu mutations without trusted source evidence.
+pub(crate) fn is_ruoshui_unadmitted_comment_commit_binding(
+    runtime: &ToolRuntime,
+    binding_id: &str,
+) -> bool {
+    runtime.plugin_gateway.binding(binding_id).is_some_and(|b| {
+        b.provider_id == "ruoshui-feishu-read" && b.tool_name == "commit_feishu_doc_comment"
+    })
+}
+
+fn ruoshui_require_chatgpt_action_provenance(binding: &PluginBinding) -> Result<(), GatewayError> {
+    if binding.provider_id != "ruoshui-feishu-read"
+        || !matches!(
+            binding.tool_name.as_str(),
+            "commit_feishu_bitable_generic_write" | "commit_feishu_doc_comment"
+        )
+    {
+        return Ok(());
+    }
+    Err(GatewayError::local(
+        "HOST_ACTION_PROVENANCE_UNAVAILABLE",
+        "Protected Feishu mutation has no independently verified ChatGPT user-action origin; WebCodex Console OAuth approval is not an alternative and no effect was dispatched",
+    ))
+}
+
+fn require_ruoshui_generic_write_host_receipt(
+    runtime: &PluginGatewayRuntime,
+    binding: &PluginBinding,
+    arguments: &Value,
+) -> Result<Option<Value>, GatewayError> {
+    if binding.provider_id != "ruoshui-feishu-read"
+        || binding.tool_name != "commit_feishu_bitable_generic_write"
+    {
+        return Ok(None);
+    }
+    let project = binding.project.as_ref().ok_or_else(|| {
+        GatewayError::local(
+            "ruoshui_host_project_binding_required",
+            "A real exact projectBound Plugin binding is required before generic Bitable commit",
+        )
+    })?;
+    let values = arguments.as_object().ok_or_else(|| {
+        GatewayError::local(
+            "ruoshui_host_user_approval_not_attested",
+            "No valid bounded commit arguments",
+        )
+    })?;
+    if values.contains_key("host_approval_receipt") {
+        return Err(GatewayError::local(
+            "ruoshui_model_attestation_injection_denied",
+            "Signed Host proof can only be generated by Server, never supplied in model arguments",
+        ));
+    }
+    let (Some(preview_id), Some(approval_code), Some(plan_sha256)) = (
+        values.get("preview_id").and_then(Value::as_str),
+        values.get("approval_code").and_then(Value::as_str),
+        values.get("preview_sha256").and_then(Value::as_str),
+    ) else {
+        return Err(GatewayError::local(
+            "ruoshui_host_user_approval_not_attested",
+            "Generic Bitable commit requires exact preview and separately confirmed code",
+        ));
+    };
+    // The registry is entirely Server-owned, populated only by the managed
+    // OAuth operator Runtime Console path. Client arguments alone never create
+    // approval; the same callback is not exposed as a Plugin Tool.
+    // Enroll/load the signer BEFORE consuming the approval; no server key
+    // means no dispatch, not a model-side fallback.
+    let encoded = std::env::var(RUOSHUI_ED25519_KEY_ENV).map_err(|_| {
+        GatewayError::local(
+            "ruoshui_host_signing_key_not_enrolled",
+            "Server-only Host approval signer missing",
+        )
+    })?;
+    let pkcs8 = B64_STANDARD.decode(encoded.as_bytes()).map_err(|_| {
+        GatewayError::local(
+            "ruoshui_host_signing_key_invalid",
+            "Server-only signer is not base64 PKCS8",
+        )
+    })?;
+    let now = ruoshui_now_seconds();
+    // Key parser is also invoked by the signing helper. This is intentional:
+    // reject invalid enrollment before any one-shot authorization is consumed.
+    Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| {
+        GatewayError::local(
+            "ruoshui_host_signing_key_invalid",
+            "Server-only signer is not Ed25519 PKCS8",
+        )
+    })?;
+    let approved_expires = runtime.take_ruoshui_operator_approval(
+        &project.canonical_id,
+        &binding.client_id,
+        preview_id,
+        approval_code,
+        plan_sha256,
+        now,
+    )?;
+    ruoshui_sign_receipt_with_key(
+        binding,
+        preview_id,
+        plan_sha256,
+        now,
+        approved_expires,
+        &pkcs8,
+    )
+    .map(Some)
+}
+
 async fn call_plugin(
     runtime: &ToolRuntime,
     args: PluginToolCall,
@@ -745,7 +1414,7 @@ async fn call_plugin(
         ));
     }
     let binding_id = required_binding(args.binding.as_deref())?.to_string();
-    let arguments = args.arguments.ok_or_else(|| {
+    let mut arguments = args.arguments.ok_or_else(|| {
         GatewayError::local("invalid_arguments", "action=call requires arguments")
     })?;
     if !arguments.is_object() {
@@ -797,6 +1466,55 @@ async fn call_plugin(
     } else {
         None
     };
+
+    // A bound Plugin name proves which tool is being invoked, not which
+    // ChatGPT Identity or real user turn authorized a generic Feishu write.
+    // Keep the existing four-table scoped Owner and every unrelated provider
+    // unchanged; block only this not-yet-admitted generic mutation.
+    if let Some(read_receipt) = ruoshui_sign_read_only_host_identity(&observed, &arguments)? {
+        let Some(params) = arguments.as_object_mut() else {
+            unreachable!()
+        };
+        params.insert("host_read_receipt".into(), read_receipt);
+        validate_json_value(
+            &arguments,
+            PLUGIN_MAX_ARGUMENT_BYTES,
+            "Host-attested GET parameters",
+        )
+        .map_err(|_| {
+            GatewayError::local(
+                "ruoshui_attestation_out_of_bounds",
+                "Host read proof too large",
+            )
+        })?;
+    }
+    // Require a matching Native Tool schema BEFORE the one-shot server-owned
+    // approval is consumed. A missing/malformed receipt field must never be
+    // discovered only after the Runner has begun dispatch.
+    ruoshui_preflight_generic_signed_receipt_schema(&observed, &arguments)?;
+    // Never turn a Console-only OAuth click into a ChatGPT-native user grant.
+    // If the platform does not expose a trusted exact-action provenance, deny
+    // BEFORE consuming any one-shot operator approval or dispatching effects.
+    ruoshui_require_chatgpt_action_provenance(&observed)?;
+    if let Some(receipt) =
+        require_ruoshui_generic_write_host_receipt(&runtime.plugin_gateway, &observed, &arguments)?
+    {
+        let Some(params) = arguments.as_object_mut() else {
+            unreachable!()
+        };
+        params.insert("host_approval_receipt".into(), receipt);
+        validate_json_value(
+            &arguments,
+            PLUGIN_MAX_ARGUMENT_BYTES,
+            "host-attested tool arguments",
+        )
+        .map_err(|_| {
+            GatewayError::local(
+                "ruoshui_attestation_out_of_bounds",
+                "Signed receipt exceeds transport limit",
+            )
+        })?;
+    }
 
     // Deliberately do not re-list/re-resolve the provider here. The exact
     // provider instance, tool name, and schema from this binding are the only
@@ -1611,6 +2329,456 @@ mod tests {
         assert!(!encoded.contains("provider-a-instance"));
     }
 
+    fn ruoshui_generic_test_approval() -> RuoshuiBitableApprovalInput {
+        RuoshuiBitableApprovalInput {
+            preview_id: "a".repeat(32),
+            approval_code: "ABCDEFGH".to_string(),
+            preview_sha256: "b".repeat(64),
+        }
+    }
+
+    #[test]
+    fn ruoshui_host_approval_positive_once_and_replay_denied() {
+        let runtime = PluginGatewayRuntime::default();
+        let approval = ruoshui_generic_test_approval();
+        runtime
+            .record_ruoshui_operator_approval_at(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval,
+                1_000,
+            )
+            .expect("trusted server-only fixture may record approved exact plan");
+        runtime
+            .take_ruoshui_operator_approval(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval.preview_id,
+                &approval.approval_code,
+                &approval.preview_sha256,
+                1_001,
+            )
+            .expect("matching exact one-shot approval");
+        let err = runtime
+            .take_ruoshui_operator_approval(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval.preview_id,
+                &approval.approval_code,
+                &approval.preview_sha256,
+                1_002,
+            )
+            .expect_err("no replay allowed");
+        assert_eq!(err.code, "ruoshui_host_user_approval_not_attested");
+    }
+
+    #[test]
+    fn ruoshui_host_approval_wrong_code_project_client_and_expiry_fail_closed() {
+        let runtime = PluginGatewayRuntime::default();
+        let approval = ruoshui_generic_test_approval();
+        runtime
+            .record_ruoshui_operator_approval_at(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval,
+                1_000,
+            )
+            .unwrap();
+        for (project, client, code, when) in [
+            (
+                "agent:runner:other-identity",
+                "ruoshui-runner-a",
+                "ABCDEFGH",
+                1_001,
+            ),
+            (
+                "agent:runner:ruoshui-project-1",
+                "other-runner",
+                "ABCDEFGH",
+                1_001,
+            ),
+            (
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                "ABCDEFGJ",
+                1_001,
+            ),
+            (
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                "ABCDEFGH",
+                1_900,
+            ),
+        ] {
+            let err = runtime
+                .take_ruoshui_operator_approval(
+                    project,
+                    client,
+                    &approval.preview_id,
+                    code,
+                    &approval.preview_sha256,
+                    when,
+                )
+                .expect_err("project/client/code/expiry mismatch must block");
+            assert_eq!(err.code, "ruoshui_host_user_approval_not_attested");
+        }
+    }
+
+    #[test]
+    fn ruoshui_host_approval_rejects_wrong_plan_sha_without_consuming() {
+        let runtime = PluginGatewayRuntime::default();
+        let approval = ruoshui_generic_test_approval();
+        runtime
+            .record_ruoshui_operator_approval_at(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval,
+                1_000,
+            )
+            .unwrap();
+        let err = runtime
+            .take_ruoshui_operator_approval(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval.preview_id,
+                &approval.approval_code,
+                &"c".repeat(64),
+                1_001,
+            )
+            .expect_err("matching preview/code cannot authorize a different plan");
+        assert_eq!(err.code, "ruoshui_host_user_approval_not_attested");
+        runtime
+            .take_ruoshui_operator_approval(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &approval.preview_id,
+                &approval.approval_code,
+                &approval.preview_sha256,
+                1_002,
+            )
+            .expect("the authorized exact plan still has a one-shot confirmation");
+    }
+
+    #[test]
+    fn ruoshui_host_approval_denies_model_or_unenrolled_credentials() {
+        let runtime = PluginGatewayRuntime::default();
+        let mut model = AuthContext::new(crate::auth::AuthKind::ApiToken);
+        model.user_id = Some("ruoshui".into());
+        model.scopes.push(SCOPE_PLUGIN_INVOKE.to_string());
+        let denied = runtime.record_ruoshui_operator_approval(
+            &model,
+            "agent:runner:ruoshui-project-1",
+            "ruoshui-runner-a",
+            &ruoshui_generic_test_approval(),
+        );
+        assert_eq!(denied, Err("ruoshui_managed_operator_oauth_required"));
+        // No model/API credential may create a record just by declaring an
+        // Identity string equal to the expected operator.
+        assert!(runtime
+            .ruoshui_operator_approvals
+            .lock()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn ruoshui_host_approval_malformed_duplicate_and_restart_fail_closed() {
+        let runtime = PluginGatewayRuntime::default();
+        let mut approval = ruoshui_generic_test_approval();
+        approval.preview_sha256 = "bad".into();
+        assert_eq!(
+            runtime.record_ruoshui_operator_approval_at("project", "runner", &approval, 10),
+            Err("ruoshui_exact_operator_approval_invalid"),
+        );
+        approval.preview_sha256 = "b".repeat(64);
+        runtime
+            .record_ruoshui_operator_approval_at("project", "runner", &approval, 10)
+            .unwrap();
+        assert_eq!(
+            runtime.record_ruoshui_operator_approval_at("project", "runner", &approval, 12),
+            Err("ruoshui_approval_duplicate_or_capacity_reached"),
+        );
+        let rebooted = PluginGatewayRuntime::default();
+        assert!(rebooted
+            .take_ruoshui_operator_approval(
+                "project",
+                "runner",
+                &approval.preview_id,
+                &approval.approval_code,
+                &approval.preview_sha256,
+                13,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn ruoshui_generic_bitable_without_project_binding_never_dispatches() {
+        let runtime = PluginGatewayRuntime::default();
+        let mut generic =
+            test_binding("ruoshui-feishu-read", "commit_feishu_bitable_generic_write");
+        generic.project = None;
+        let approval = ruoshui_generic_test_approval();
+        let err = require_ruoshui_generic_write_host_receipt(
+            &runtime,
+            &generic,
+            &json!({"preview_id": approval.preview_id, "approval_code": approval.approval_code}),
+        )
+        .expect_err("model cannot use a generic write without exact project binding");
+        assert_eq!(err.code, "ruoshui_host_project_binding_required");
+    }
+
+    #[test]
+    fn ruoshui_generic_host_fence_preserves_scoped_owner_and_read_only_tools() {
+        let runtime = PluginGatewayRuntime::default();
+        for tool in [
+            "prepare_feishu_bitable_scoped_record",
+            "commit_feishu_bitable_scoped_record",
+            "reconcile_feishu_bitable_scoped_record",
+            "prepare_feishu_bitable_generic_write",
+            "reconcile_feishu_bitable_generic_write",
+        ] {
+            let binding = test_binding("ruoshui-feishu-read", tool);
+            assert!(
+                require_ruoshui_generic_write_host_receipt(&runtime, &binding, &json!({})).is_ok(),
+                "original scoped Owner and preview/read-only tools stay untouched: {tool}"
+            );
+        }
+        let other = test_binding("unrelated-provider", "commit_feishu_bitable_generic_write");
+        assert!(require_ruoshui_generic_write_host_receipt(&runtime, &other, &json!({})).is_ok());
+    }
+
+    #[test]
+    fn ruoshui_chatgpt_native_gate_denies_console_only_write_before_consuming_approval() {
+        let runtime = PluginGatewayRuntime::default();
+        let binding = ruoshui_generic_schema_test_binding();
+        let exact = ruoshui_generic_test_approval();
+        runtime
+            .record_ruoshui_operator_approval_at(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &exact,
+                1_000,
+            )
+            .expect("legacy Console compatibility fixture is recorded");
+
+        let err = ruoshui_require_chatgpt_action_provenance(&binding)
+            .expect_err("Console-only approval cannot represent ChatGPT user-turn proof");
+        assert_eq!(err.code, "HOST_ACTION_PROVENANCE_UNAVAILABLE");
+
+        // The new gate never consumes the legacy one-shot approval. Only an
+        // isolated unit test may consume this server-owned fixture directly;
+        // the production call_plugin path blocks BEFORE the legacy signer.
+        let stamp = runtime
+            .take_ruoshui_operator_approval(
+                "agent:runner:ruoshui-project-1",
+                "ruoshui-runner-a",
+                &exact.preview_id,
+                &exact.approval_code,
+                &exact.preview_sha256,
+                1_001,
+            )
+            .expect("new deny guard left the one-shot approval unused");
+        assert!(stamp > 1_001);
+    }
+
+    #[test]
+    fn ruoshui_doc_comment_commit_requires_independent_chatgpt_user_action_provenance() {
+        let comment = test_binding("ruoshui-feishu-read", "commit_feishu_doc_comment");
+        let err = ruoshui_require_chatgpt_action_provenance(&comment)
+            .expect_err("a registered comment commit must not bypass the Host-origin gate");
+        assert_eq!(err.code, "HOST_ACTION_PROVENANCE_UNAVAILABLE");
+
+        // This trust boundary is provider-specific; other provider tools retain
+        // their independent admission rules.
+        let other = test_binding("another-provider", "commit_feishu_doc_comment");
+        assert!(ruoshui_require_chatgpt_action_provenance(&other).is_ok());
+    }
+
+    #[test]
+    fn ruoshui_chatgpt_native_gate_preserves_existing_scoped_and_get_only_tools() {
+        for name in [
+            "read_feishu_base_records",
+            "prepare_feishu_bitable_scoped_record",
+            "commit_feishu_bitable_scoped_record",
+            "reconcile_feishu_bitable_scoped_record",
+            "prepare_feishu_bitable_generic_write",
+            "reconcile_feishu_bitable_generic_write",
+            "prepare_feishu_doc_comment",
+            "read_feishu_doc_comments",
+            "reconcile_feishu_doc_comment",
+        ] {
+            let binding = test_binding("ruoshui-feishu-read", name);
+            assert!(
+                ruoshui_require_chatgpt_action_provenance(&binding).is_ok(),
+                "existing valid narrower-scope actions must be unaffected: {name}",
+            );
+        }
+        let other = test_binding("another-provider", "commit_feishu_bitable_generic_write");
+        assert!(ruoshui_require_chatgpt_action_provenance(&other).is_ok());
+    }
+
+    fn ruoshui_generic_schema_test_binding() -> PluginBinding {
+        let mut binding =
+            test_binding("ruoshui-feishu-read", "commit_feishu_bitable_generic_write");
+        binding.schema.project_bound = true;
+        binding.project = Some(BoundPluginProject {
+            canonical_id: "agent:runner:ruoshui-project-1".into(),
+            target: PluginProjectTarget {
+                project_id: "ruoshui-project-1".into(),
+                root_fingerprint: "sha256:exact-source-test-only".into(),
+            },
+        });
+        binding
+    }
+
+    fn ruoshui_generic_receipt_input_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "preview_id": {"type": "string", "minLength": 32, "maxLength": 32},
+                "approval_code": {"type": "string", "minLength": 8, "maxLength": 8},
+                "preview_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+                "host_approval_receipt": {
+                    "type": "object",
+                    "properties": {
+                        "claims": {
+                            "type": "object",
+                            "properties": {
+                                "v": {"type": "integer"},
+                                "aud": {"type": "string"},
+                                "iss": {"type": "string"},
+                                "identity": {"type": "string"},
+                                "provider": {"type": "string"},
+                                "tool": {"type": "string"},
+                                "preview_id": {"type": "string"},
+                                "preview_sha256": {"type": "string"},
+                                "project": {"type": "string"},
+                                "runner": {"type": "string"},
+                                "iat": {"type": "integer"},
+                                "exp": {"type": "integer"},
+                                "nonce": {"type": "string"}
+                            },
+                            "required": [
+                                "v", "aud", "iss", "identity", "provider", "tool",
+                                "preview_id", "preview_sha256", "project", "runner",
+                                "iat", "exp", "nonce"
+                            ],
+                            "additionalProperties": false
+                        },
+                        "sig": {"type": "string", "minLength": 86, "maxLength": 86}
+                    },
+                    "required": ["claims", "sig"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["preview_id", "approval_code", "preview_sha256"],
+            "additionalProperties": false
+        })
+    }
+
+    #[test]
+    fn ruoshui_generic_signed_receipt_preflight_denies_non_project_bound_tool() {
+        let mut binding = ruoshui_generic_schema_test_binding();
+        binding.schema.input_schema = ruoshui_generic_receipt_input_schema();
+        binding.schema.project_bound = false;
+        let args = json!({
+            "preview_id": "a".repeat(32),
+            "approval_code": "ABCDEFGH",
+            "preview_sha256": "b".repeat(64)
+        });
+        let error = ruoshui_preflight_generic_signed_receipt_schema(&binding, &args)
+            .expect_err("a non projectBound native tool must not carry Host approval");
+        assert_eq!(
+            error.code,
+            "ruoshui_generic_write_project_bound_schema_required"
+        );
+    }
+
+    #[test]
+    fn ruoshui_generic_signed_receipt_preflight_denies_missing_or_opaque_claims_schema() {
+        let mut binding = ruoshui_generic_schema_test_binding();
+        let args = json!({
+            "preview_id": "a".repeat(32),
+            "approval_code": "ABCDEFGH",
+            "preview_sha256": "b".repeat(64)
+        });
+        binding.schema.input_schema = json!({
+            "type": "object",
+            "properties": {
+                "preview_id": {"type": "string"},
+                "approval_code": {"type": "string"},
+                "preview_sha256": {"type": "string"}
+            },
+            "required": ["preview_id", "approval_code", "preview_sha256"],
+            "additionalProperties": false
+        });
+        let missing = ruoshui_preflight_generic_signed_receipt_schema(&binding, &args)
+            .expect_err("Runner must reject an undeclared extra Host receipt");
+        assert_eq!(missing.code, "ruoshui_host_receipt_schema_not_admitted");
+
+        let mut opaque = ruoshui_generic_receipt_input_schema();
+        opaque["properties"]["host_approval_receipt"]["properties"]["claims"] = json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false});
+        binding.schema.input_schema = opaque;
+        let rejected = ruoshui_preflight_generic_signed_receipt_schema(&binding, &args)
+            .expect_err("empty claims object schema must reject signed Host claims");
+        assert_eq!(rejected.code, "ruoshui_host_receipt_schema_not_admitted");
+    }
+
+    #[test]
+    fn ruoshui_generic_signed_receipt_preflight_accepts_exact_native_claims_schema_only() {
+        let mut binding = ruoshui_generic_schema_test_binding();
+        binding.schema.input_schema = ruoshui_generic_receipt_input_schema();
+        let args = json!({
+            "preview_id": "a".repeat(32),
+            "approval_code": "ABCDEFGH",
+            "preview_sha256": "b".repeat(64)
+        });
+        ruoshui_preflight_generic_signed_receipt_schema(&binding, &args)
+            .expect("exact declared 13-field Host claim must survive Runner schema validation");
+
+        let mut spoof = args;
+        spoof["host_approval_receipt"] =
+            json!({"claims": {"identity": "ruoshui"}, "sig": "A".repeat(86)});
+        let rejected = ruoshui_preflight_generic_signed_receipt_schema(&binding, &spoof)
+            .expect_err("model must not supply self-attested signed receipt");
+        assert_eq!(rejected.code, "ruoshui_model_attestation_injection_denied");
+    }
+
+    #[test]
+    fn ruoshui_actual_server_signer_produces_verifiable_exact_owner_claims() {
+        use ring::signature::KeyPair as _;
+        let rand = ring::rand::SystemRandom::new();
+        let private =
+            Ed25519KeyPair::generate_pkcs8(&rand).expect("test-only ephemeral Ed25519 key");
+        let parsed = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
+        let binding = ruoshui_generic_schema_test_binding();
+        let receipt = ruoshui_sign_receipt_with_key(
+            &binding,
+            &"a".repeat(32),
+            &"b".repeat(64),
+            1_000,
+            1_120,
+            private.as_ref(),
+        )
+        .expect("Rust Host must sign a bounded exact scope receipt");
+        let claims = &receipt["claims"];
+        assert_eq!(claims["aud"], "ruoshui-feishu-generic-owner-v1");
+        assert_eq!(claims["project"], "agent:runner:ruoshui-project-1");
+        assert_eq!(claims["runner"], "runner-a");
+        assert_eq!(claims["tool"], "commit_feishu_bitable_generic_write");
+        assert_eq!(claims["exp"], 1_120);
+        let proof = URL_SAFE_NO_PAD
+            .decode(receipt["sig"].as_str().unwrap())
+            .unwrap();
+        let canonical = serde_json::to_vec(claims).unwrap();
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ED25519,
+            parsed.public_key().as_ref(),
+        )
+        .verify(&canonical, &proof)
+        .expect("the real Host signature must verify over exactly the serialized claims");
+    }
+
     #[test]
     fn plugin_operation_policy_distinguishes_inspect_execution_and_management() {
         use crate::tool_runtime::specialized::SpecializedEffect;
@@ -1647,5 +2815,189 @@ mod tests {
             PluginOperation::Call.policy().authority,
             SpecializedAuthorityRequirement::Scope(SCOPE_PLUGIN_INVOKE)
         );
+    }
+}
+
+#[cfg(test)]
+mod ruoshui_comment_form_state_tests {
+    use super::*;
+
+    fn scope() -> RuoshuiCommentFormScope {
+        RuoshuiCommentFormScope {
+            authenticated_user_id: "ruoshui-verified-oauth-user".into(),
+            authenticated_oauth_client_id: "chatgpt-client-bound".into(),
+            project: "agent:ruoshui:ruoshui-ai-os".into(),
+            binding_id: "wc_pbind_abcd1234".into(),
+            runner_client_id: "ruoshui-independent-canary".into(),
+            preview_id: "1".repeat(32),
+            original_comment_sha256: "2".repeat(64),
+            sealed_runtime_id: "RUNTIME-20261212-999".into(),
+            sealed_bundle_sha: "3".repeat(40),
+            exact_39_source_sha: "4".repeat(40),
+        }
+    }
+
+    #[test]
+    fn state_is_one_time_and_a_form_accept_never_grants_write_authority() {
+        let store = PluginGatewayRuntime::default();
+        let s = scope();
+        let token = store.issue_ruoshui_comment_form_state_at(&s, 1000).unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, true, 1001),
+            Ok(RuoshuiCommentFormTransportOutcome::AcceptedButNotAuthorized)
+        );
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, true, 1002),
+            Err("RUOSHUI_COMMENT_FORM_MISSING_OR_REPLAYED")
+        );
+    }
+
+    #[test]
+    fn decline_is_single_use_and_not_a_permission() {
+        let store = PluginGatewayRuntime::default();
+        let s = scope();
+        let token = store.issue_ruoshui_comment_form_state_at(&s, 1000).unwrap();
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, false, 1001),
+            Ok(RuoshuiCommentFormTransportOutcome::DeclinedOrCancelled)
+        );
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, true, 1002),
+            Err("RUOSHUI_COMMENT_FORM_MISSING_OR_REPLAYED")
+        );
+    }
+
+    #[test]
+    fn wrong_identity_runner_preview_runtime_and_source_are_denied_without_consumption() {
+        let store = PluginGatewayRuntime::default();
+        let s = scope();
+        let token = store.issue_ruoshui_comment_form_state_at(&s, 1000).unwrap();
+        let mut wrong = s.clone();
+        wrong.authenticated_user_id = "different-user".into();
+        assert!(store
+            .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
+            .is_err());
+        wrong = s.clone();
+        wrong.authenticated_oauth_client_id = "different-client".into();
+        assert!(store
+            .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
+            .is_err());
+        wrong = s.clone();
+        wrong.project = "agent:other:cross-identity".into();
+        assert!(store
+            .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
+            .is_err());
+        wrong = s.clone();
+        wrong.runner_client_id = "other-runner".into();
+        assert!(store
+            .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
+            .is_err());
+        wrong = s.clone();
+        wrong.binding_id = "wc_pbind_different".into();
+        assert!(store
+            .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
+            .is_err());
+        wrong = s.clone();
+        wrong.preview_id = "e".repeat(32);
+        assert!(store
+            .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
+            .is_err());
+        wrong = s.clone();
+        wrong.original_comment_sha256 = "e".repeat(64);
+        assert!(store
+            .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
+            .is_err());
+        wrong = s.clone();
+        wrong.sealed_runtime_id = "RUNTIME-20261212-001".into();
+        assert!(store
+            .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
+            .is_err());
+        wrong = s.clone();
+        wrong.sealed_bundle_sha = "e".repeat(40);
+        assert!(store
+            .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
+            .is_err());
+        wrong = s.clone();
+        wrong.exact_39_source_sha = "e".repeat(40);
+        assert!(store
+            .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
+            .is_err());
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, true, 1001),
+            Ok(RuoshuiCommentFormTransportOutcome::AcceptedButNotAuthorized)
+        );
+    }
+
+    #[test]
+    fn expired_unknown_and_restarted_state_fail_closed() {
+        let store = PluginGatewayRuntime::default();
+        let s = scope();
+        let token = store.issue_ruoshui_comment_form_state_at(&s, 1000).unwrap();
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, true, 999),
+            Err("RUOSHUI_COMMENT_FORM_EXPIRED_OR_SCOPE_CHANGED")
+        );
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, true, 1180),
+            Err("RUOSHUI_COMMENT_FORM_EXPIRED_OR_SCOPE_CHANGED")
+        );
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&"f".repeat(64), &s, true, 1001),
+            Err("RUOSHUI_COMMENT_FORM_MISSING_OR_REPLAYED")
+        );
+        let after_restart = PluginGatewayRuntime::default();
+        assert_eq!(
+            after_restart.consume_ruoshui_comment_form_state_at(&token, &s, true, 1001),
+            Err("RUOSHUI_COMMENT_FORM_MISSING_OR_REPLAYED")
+        );
+    }
+
+    #[test]
+    fn one_pending_approval_per_project_preview_and_bounded_capacity() {
+        let store = PluginGatewayRuntime::default();
+        let s = scope();
+        store.issue_ruoshui_comment_form_state_at(&s, 1000).unwrap();
+        assert_eq!(
+            store.issue_ruoshui_comment_form_state_at(&s, 1001),
+            Err("RUOSHUI_COMMENT_FORM_DUPLICATE_OR_FULL")
+        );
+        for index in 1..RUOSHUI_COMMENT_FORM_MAX_PENDING {
+            let mut next = s.clone();
+            next.preview_id = format!("{:032x}", index);
+            store
+                .issue_ruoshui_comment_form_state_at(&next, 1001)
+                .unwrap();
+        }
+        let mut next = s.clone();
+        next.preview_id = "f".repeat(32);
+        assert_eq!(
+            store.issue_ruoshui_comment_form_state_at(&next, 1002),
+            Err("RUOSHUI_COMMENT_FORM_DUPLICATE_OR_FULL")
+        );
+        assert!(store
+            .issue_ruoshui_comment_form_state_at(&next, 1181)
+            .is_ok());
+    }
+
+    #[test]
+    fn malformed_host_preview_or_source_scope_fails_before_issue() {
+        let store = PluginGatewayRuntime::default();
+        let mut s = scope();
+        s.preview_id = "../other-identity".into();
+        assert_eq!(
+            store.issue_ruoshui_comment_form_state_at(&s, 1000),
+            Err("RUOSHUI_COMMENT_FORM_SCOPE_UNVERIFIED")
+        );
+        s = scope();
+        s.original_comment_sha256 = "not-verified".into();
+        assert!(store.issue_ruoshui_comment_form_state_at(&s, 1000).is_err());
+        s = scope();
+        s.sealed_bundle_sha = "Z".repeat(40);
+        assert!(store.issue_ruoshui_comment_form_state_at(&s, 1000).is_err());
+        s = scope();
+        s.binding_id.clear();
+        assert!(store.issue_ruoshui_comment_form_state_at(&s, 1000).is_err());
     }
 }
