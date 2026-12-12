@@ -131,6 +131,7 @@ impl RuoshuiCommentFormScope {
 #[derive(Debug, Clone)]
 struct RuoshuiCommentFormState {
     scope: RuoshuiCommentFormScope,
+    issued_at: u64,
     expires_at: u64,
 }
 
@@ -180,6 +181,7 @@ impl PluginGatewayRuntime {
             request_state.clone(),
             RuoshuiCommentFormState {
                 scope: scope.clone(),
+                issued_at: now,
                 expires_at: now.saturating_add(RUOSHUI_COMMENT_FORM_TTL_SECONDS),
             },
         );
@@ -204,7 +206,7 @@ impl PluginGatewayRuntime {
         let Some(record) = pending.get(request_state) else {
             return Err("RUOSHUI_COMMENT_FORM_MISSING_OR_REPLAYED");
         };
-        if record.expires_at <= now || !scope.shape_valid() || record.scope != *scope {
+        if now < record.issued_at || record.expires_at <= now || !scope.shape_valid() || record.scope != *scope {
             return Err("RUOSHUI_COMMENT_FORM_EXPIRED_OR_SCOPE_CHANGED");
         }
         pending.remove(request_state);
@@ -2929,6 +2931,10 @@ mod ruoshui_comment_form_state_tests {
         let store = PluginGatewayRuntime::default();
         let s = scope();
         let token = store.issue_ruoshui_comment_form_state_at(&s, 1000).unwrap();
+        assert_eq!(
+            store.consume_ruoshui_comment_form_state_at(&token, &s, true, 999),
+            Err("RUOSHUI_COMMENT_FORM_EXPIRED_OR_SCOPE_CHANGED")
+        );
         assert_eq!(
             store.consume_ruoshui_comment_form_state_at(&token, &s, true, 1180),
             Err("RUOSHUI_COMMENT_FORM_EXPIRED_OR_SCOPE_CHANGED")
