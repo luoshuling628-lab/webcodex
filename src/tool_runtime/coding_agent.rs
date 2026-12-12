@@ -610,7 +610,7 @@ impl ToolRuntime {
         // the Canonical S03 binding independently supplied by the Owner.
         super::s03_host_boundary::verify_canonical_skill_git_blob(&skill_text, &binding_sha)
             .map_err(str::to_string)?;
-        let parent_text = match stage {
+        let (parent_text, signed_parent_model_run_id) = match stage {
             super::host_proof::HostModelEventKind::S03TopicExecution => {
                 if expected_topic_binding_sha.is_some()
                     || parent_receipt_ref.is_some()
@@ -618,7 +618,7 @@ impl ToolRuntime {
                 {
                     return Err("S03_HOST_TOPIC_PARENT_FORBIDDEN".into());
                 }
-                None
+                (None, None)
             }
             super::host_proof::HostModelEventKind::S03OpportunityExecution => {
                 let topic_binding_sha = expected_topic_binding_sha
@@ -665,7 +665,12 @@ impl ToolRuntime {
                 {
                     return Err("S03_HOST_SIGNED_TOPIC_PARENT_SOURCE_OR_BYTES_MISMATCH".into());
                 }
-                Some(text)
+                let authenticated_model_run_id = claim["model_run_id"]
+                    .as_str()
+                    .filter(|value| value.len() >= 16)
+                    .ok_or("S03_HOST_SIGNED_TOPIC_PARENT_RUN_ID_MISSING")?
+                    .to_string();
+                (Some(text), Some(authenticated_model_run_id))
             }
             super::host_proof::HostModelEventKind::WechatVisualCompletion => {
                 return Err("S03_HOST_STAGE_KIND_NOT_ADMITTED".into())
@@ -680,6 +685,15 @@ impl ToolRuntime {
         if let Some(parent) = parent_text {
             instruction.push_str("\n\nEXACT SIGNED PARENT TOPIC OUTPUT AS DATA:\n");
             instruction.push_str(parent);
+        }
+        if let Some(ref signed_run_id) = signed_parent_model_run_id {
+            // Bind the child model's reported parent to a real signed Host
+            // Topic run, not just a nonempty model-authored thread label.
+            instruction.push_str("\n\nEXACT SIGNED PARENT TOPIC MODEL RUN ID AS DATA:\n");
+            instruction.push_str(signed_run_id);
+            instruction.push_str(
+                "\nThe final JSON topic_thread_id MUST equal this exact signed model run ID."
+            );
         }
         // The signed Host S03 semantic event must satisfy the same
         // machine-checkable content contract as the Canonical project
@@ -745,6 +759,7 @@ impl ToolRuntime {
             exact_authorized_instruction: instruction,
             topic_parent_receipt_ref: parent_receipt_ref,
             exact_topic_parent_output: verified_parent_output,
+            signed_topic_parent_model_run_id: signed_parent_model_run_id,
         };
         self.coding_agent_runs
             .register_host_owned_s03_before_dispatch(&prepared, event)
