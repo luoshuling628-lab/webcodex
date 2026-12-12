@@ -139,9 +139,10 @@ impl RuoshuiCommentFormScope {
             && self.binding_id.len() <= 96
             && is_lower_hex(&self.preview_id, 32)
             && (8..=128).contains(&self.document_token.len())
-            && self.document_token.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
-            })
+            && self
+                .document_token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
             && is_lower_hex(&self.original_comment_sha256, 64)
             && is_lower_hex(&self.target_scope_sha256, 64)
             && self.target_scope_sha256 == self.exact_target_scope_sha256()
