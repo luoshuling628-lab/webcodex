@@ -779,7 +779,38 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
                 .with_request_mcp_host_policy(policy_selection),
         )
     };
-    let auth = depot.obtain::<crate::auth::AuthContext>().ok().cloned();
+    let mut auth = depot.obtain::<crate::auth::AuthContext>().ok().cloned();
+    // Optional external platform action source. A Window marker, OAuth user,
+    // model argument and MCP form response do not satisfy this signature.
+    // An absent header preserves the existing protected-write denial.
+    if let Some(header) = req.headers().get("x-webcodex-chatgpt-user-action") {
+        let valid = header.to_str().ok().and_then(|raw| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            crate::auth::platform_user_action::verify_signed_request_header(
+                raw, auth.as_ref(), &request.method, &request.params, now,
+            )
+        });
+        if let (Some(subject), Some(verified)) = (auth.as_mut(), valid) {
+            subject.verified_platform_action = Some(verified);
+        } else {
+            let status = StatusCode::FORBIDDEN;
+            guard.parsed("signed_chatgpt_action_source_invalid");
+            guard.response_serialized(
+                status.as_u16(), None, Some(false), None,
+                "signed_chatgpt_action_source_invalid",
+            );
+            res.status_code(status);
+            res.render(json_error(status, "Signed ChatGPT action source was not verified"));
+            guard.handler_returned(
+                status.as_u16(), None, Some(false), None,
+                "signed_chatgpt_action_source_invalid",
+            );
+            return;
+        }
+    }
     let window = match crate::client_window::mcp_window(
         req,
         &request.params,

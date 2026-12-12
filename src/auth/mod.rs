@@ -40,6 +40,7 @@ use salvo::prelude::*;
 // ---------------------------------------------------------------------------
 
 mod context;
+pub(crate) mod platform_user_action;
 mod project_credential;
 pub mod scopes;
 

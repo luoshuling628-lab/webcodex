@@ -1501,6 +1501,67 @@ pub(crate) fn is_ruoshui_unadmitted_comment_commit_binding(
     })
 }
 
+/// Inspect only an actual independently verified HTTP ingress signature.
+/// This cannot authorize mutation until the existing Host has independently
+/// verified the exact ACTIVE SEALED Runtime, signed source and durable nonce.
+/// Never treat this observation as a Feishu OAuth or original Owner grant.
+fn ruoshui_inspect_signed_platform_action_without_mutation(
+    runtime: &PluginGatewayRuntime,
+    binding_id: &str,
+    binding: &PluginBinding,
+    arguments: &Value,
+    auth: Option<&AuthContext>,
+) -> Result<(), GatewayError> {
+    if binding.provider_id != "ruoshui-feishu-read"
+        || binding.tool_name != "commit_feishu_doc_comment"
+    {
+        return Ok(());
+    }
+    // An absent proof is handled by the existing unconditional write guard.
+    let Some((auth, proof)) = auth.and_then(|a| {
+        a.verified_platform_action.as_ref().map(|p| (a, &p.claims))
+    }) else {
+        return Ok(());
+    };
+    let denied = || GatewayError::local(
+        "HOST_ACTION_SIGNED_SOURCE_SCOPE_MISMATCH",
+        "The external signature is not bound to the exact original prepared subject",
+    );
+    let project = binding.project.as_ref().ok_or_else(denied)?;
+    let preview_id = arguments.get("preview_id")
+        .and_then(Value::as_str).ok_or_else(denied)?;
+    if proof.binding_id != binding_id
+        || proof.tool != binding.tool_name
+        || proof.project_id != project.canonical_id
+        || proof.runner_instance_id != binding.runner_instance_id
+        || proof.provider_instance_id != binding.provider_instance_id
+        || proof.preview_id != preview_id
+    {
+        return Err(denied());
+    }
+    // The prepared comment content comes from the original Owner/Native
+    // result, not from the platform header, model or an arbitrary preview ID.
+    let owner = runtime.require_ruoshui_comment_prepare_owner_at(
+        auth, binding, project, preview_id, ruoshui_now_seconds(),
+    )?;
+    let mut target = Sha256::new();
+    target.update(b"ruoshui:feishu:docx-comment\0");
+    target.update(owner.document_token.as_bytes());
+    target.update(b"\0");
+    target.update(owner.comment_sha256.as_bytes());
+    target.update(b"\0");
+    target.update(preview_id.as_bytes());
+    if proof.target_scope_sha256 != format!("{:x}", target.finalize()) {
+        return Err(denied());
+    }
+    // Separate Runtime source admission and durable reservation adapters have
+    // not yet passed actual Host E2E. Refuse even a valid external signature.
+    Err(GatewayError::local(
+        "HOST_ACTION_RUNTIME_ADMISSION_UNAVAILABLE",
+        "Signed source is verified but exact Runtime/Owner durable write admission is not",
+    ))
+}
+
 fn ruoshui_require_chatgpt_action_provenance(binding: &PluginBinding) -> Result<(), GatewayError> {
     if binding.provider_id != "ruoshui-feishu-read"
         || !matches!(
@@ -1836,6 +1897,9 @@ async fn call_plugin(
     // Never turn a Console-only OAuth click into a ChatGPT-native user grant.
     // If the platform does not expose a trusted exact-action provenance, deny
     // BEFORE consuming any one-shot operator approval or dispatching effects.
+    ruoshui_inspect_signed_platform_action_without_mutation(
+        &runtime.plugin_gateway, &binding_id, &observed, &arguments, auth,
+    )?;
     ruoshui_require_chatgpt_action_provenance(&observed)?;
     if let Some(receipt) =
         require_ruoshui_generic_write_host_receipt(&runtime.plugin_gateway, &observed, &arguments)?
