@@ -1431,6 +1431,127 @@ fn require_ruoshui_generic_write_host_receipt(
     .map(Some)
 }
 
+/// Internal-only boundary for obtaining the *already persisted* Python Owner
+/// comment body. This does NOT issue a ChatGPT form or authorize a POST.
+/// Do not surface this function through plugin_tool, a model-supplied action,
+/// or a publicly callable MCP endpoint. The caller must still independently
+/// attest the original user turn and ACTIVE SEALED Runtime source binding.
+fn ruoshui_private_comment_project(
+    binding: &PluginBinding,
+) -> Result<&BoundPluginProject, GatewayError> {
+    if binding.provider_id != "ruoshui-feishu-read"
+        || !matches!(
+            binding.tool_name.as_str(),
+            "prepare_feishu_doc_comment" | "reconcile_feishu_doc_comment"
+        )
+        || !binding.schema.project_bound
+    {
+        return Err(GatewayError::local(
+            "ruoshui_comment_private_source_unverified",
+            "Internal preview readback requires an exact projectBound comment Native observation",
+        ));
+    }
+    binding.project.as_ref().ok_or_else(|| {
+        GatewayError::local(
+            "ruoshui_comment_private_project_required",
+            "Internal preview readback requires an authorized exact Project",
+        )
+    })
+}
+
+/// The Server resolves its own retained binding and authenticated principal,
+/// then dispatches a read-only request to the same Runner and original Native
+/// provider. No user-selected executable, SQL, path, or Host token crosses
+/// this interface. This is a pre-admission private readback candidate only.
+#[allow(dead_code)] // Awaiting separately admitted authenticated form issuance.
+pub(crate) async fn read_ruoshui_comment_preview_private(
+    runtime: &ToolRuntime,
+    binding_id: &str,
+    preview_id: &str,
+    auth: Option<&AuthContext>,
+) -> Result<RuoshuiCommentPrivatePreview, GatewayError> {
+    let Some(auth) = auth.filter(|auth| {
+        auth.has_scope(SCOPE_PLUGIN_INSPECT) && auth.has_scope(crate::auth::SCOPE_PROJECT_READ)
+    }) else {
+        return Err(GatewayError::local(
+            "ruoshui_comment_private_scope_unavailable",
+            "Authenticated Plugin inspect and exact Project read scopes are required",
+        ));
+    };
+    let binding_id = required_binding(Some(binding_id))?;
+    let binding = runtime
+        .plugin_gateway
+        .binding(binding_id)
+        .ok_or_else(describe_required_error)?;
+    let project = ruoshui_private_comment_project(&binding)?.clone();
+    let runner = resolve_runner(runtime, &binding.client_id, Some(auth))
+        .await
+        .map_err(|_| describe_required_error())?;
+    if runner.runner_instance_id != binding.runner_instance_id {
+        runtime.plugin_gateway.forget(binding_id);
+        return Err(GatewayError::local(
+            "plugin_replaced",
+            "The exact Runner instance changed; the private read was not dispatched",
+        ));
+    }
+    let current_project = resolve_bound_project(
+        runtime,
+        &project.canonical_id,
+        &runner.client_id,
+        crate::auth::SCOPE_PROJECT_READ,
+        Some(auth),
+    )
+    .await?;
+    if current_project != project {
+        runtime.plugin_gateway.forget(binding_id);
+        return Err(GatewayError::local(
+            "plugin_project_changed",
+            "The exact Project changed before private readback",
+        ));
+    }
+    let request = PluginGatewayRequest::RuoshuiCommentPreviewRead {
+        provider_id: binding.provider_id,
+        provider_instance_id: binding.provider_instance_id,
+        project_target: current_project.target,
+        preview_id: preview_id.to_owned(),
+    };
+    validate_request(&request).map_err(|_| {
+        GatewayError::local(
+            "ruoshui_comment_private_request_invalid",
+            "Private comment preview request is not an exact valid scope",
+        )
+    })?;
+    let response = execute_exact(runtime, &runner, request.clone(), Some(auth)).await?;
+    if let Some(error) = response.error.clone() {
+        return Err(response_error(response.dispatch_state, error));
+    }
+    validate_response_for_request(&request, &response).map_err(|_| {
+        GatewayError::local(
+            "ruoshui_comment_private_response_unverified",
+            "Private comment Owner readback was not bound to the exact request",
+        )
+    })?;
+    let Some(PluginGatewayResponsePayload::RuoshuiCommentPreview { preview }) = response.payload
+    else {
+        return Err(GatewayError::local(
+            "ruoshui_comment_private_response_unverified",
+            "Runner did not return the expected private readback",
+        ));
+    };
+    let now = ruoshui_now_seconds();
+    if preview.expires_at_unix <= now
+        || preview.expires_at_unix.saturating_sub(now) > 900
+    {
+        return Err(GatewayError::local(
+            "ruoshui_comment_private_preview_expired",
+            "Prepared comment preview is no longer usable",
+        ));
+    }
+    // This is intentionally just Owner source data. It is NOT a Runtime
+    // admission proof, ChatGPT action grant, or writable approval receipt.
+    Ok(preview)
+}
+
 async fn call_plugin(
     runtime: &ToolRuntime,
     args: PluginToolCall,
@@ -3066,5 +3187,57 @@ mod ruoshui_comment_form_state_tests {
         s = scope();
         s.binding_id.clear();
         assert!(store.issue_ruoshui_comment_form_state_at(&s, 1000).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ruoshui_comment_private_readback_binding_tests {
+    use super::*;
+
+    fn observation(tool: &str, provider: &str, project_bound: bool) -> PluginBinding {
+        PluginBinding {
+            client_id: "existing_runner".into(),
+            runner_instance_id: "frozen_instance".into(),
+            provider_id: provider.into(),
+            provider_instance_id: "frozen_provider".into(),
+            tool_name: tool.into(),
+            schema: PluginSchemaObservation {
+                project_bound,
+                input_schema: json!({"type":"object","properties":{}}),
+                output_schema: None,
+                annotations: None,
+            },
+            project: Some(BoundPluginProject {
+                canonical_id: "ruoshui-project".into(),
+                target: PluginProjectTarget {
+                    project_id: "existing-project".into(),
+                    root_fingerprint: "verified-root".into(),
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn only_original_project_bound_readback_surfaces_are_accepted() {
+        assert!(ruoshui_private_comment_project(
+            &observation("prepare_feishu_doc_comment", "ruoshui-feishu-read", true)
+        ).is_ok());
+        assert!(ruoshui_private_comment_project(
+            &observation("reconcile_feishu_doc_comment", "ruoshui-feishu-read", true)
+        ).is_ok());
+        assert!(ruoshui_private_comment_project(
+            &observation("commit_feishu_doc_comment", "ruoshui-feishu-read", true)
+        ).is_err());
+        assert!(ruoshui_private_comment_project(
+            &observation("prepare_feishu_doc_comment", "another-provider", true)
+        ).is_err());
+        assert!(ruoshui_private_comment_project(
+            &observation("prepare_feishu_doc_comment", "ruoshui-feishu-read", false)
+        ).is_err());
+        let mut missing = observation(
+            "prepare_feishu_doc_comment", "ruoshui-feishu-read", true
+        );
+        missing.project = None;
+        assert!(ruoshui_private_comment_project(&missing).is_err());
     }
 }
