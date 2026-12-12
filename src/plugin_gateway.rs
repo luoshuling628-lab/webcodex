@@ -95,13 +95,31 @@ struct RuoshuiCommentFormScope {
     binding_id: String,
     runner_client_id: String,
     preview_id: String,
+    document_token: String,
     original_comment_sha256: String,
+    target_scope_sha256: String,
     sealed_runtime_id: String,
     sealed_bundle_sha: String,
     exact_39_source_sha: String,
 }
 
 impl RuoshuiCommentFormScope {
+    /// Matches the original Python Feishu Docx comment Owner's target scope:
+    /// sha256("ruoshui:feishu:docx-comment\\0" + doc + "\\0" +
+    ///        sha256(original_comment_text) + "\\0" + preview_id).
+    /// The fields MUST be independently obtained from the existing Owner's
+    /// persisted preview readback rather than from model-generated arguments.
+    fn exact_target_scope_sha256(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"ruoshui:feishu:docx-comment\0");
+        digest.update(self.document_token.as_bytes());
+        digest.update(b"\0");
+        digest.update(self.original_comment_sha256.as_bytes());
+        digest.update(b"\0");
+        digest.update(self.preview_id.as_bytes());
+        format!("{:x}", digest.finalize())
+    }
+
     fn shape_valid(&self) -> bool {
         let is_lower_hex = |value: &str, len: usize| -> bool {
             value.len() == len
@@ -120,7 +138,13 @@ impl RuoshuiCommentFormScope {
             && self.binding_id.starts_with("wc_pbind_")
             && self.binding_id.len() <= 96
             && is_lower_hex(&self.preview_id, 32)
+            && (8..=128).contains(&self.document_token.len())
+            && self.document_token.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+            })
             && is_lower_hex(&self.original_comment_sha256, 64)
+            && is_lower_hex(&self.target_scope_sha256, 64)
+            && self.target_scope_sha256 == self.exact_target_scope_sha256()
             && self.sealed_runtime_id.starts_with("RUNTIME-")
             && self.sealed_runtime_id.len() == 20
             && is_lower_hex(&self.sealed_bundle_sha, 40)
@@ -2823,18 +2847,32 @@ mod ruoshui_comment_form_state_tests {
     use super::*;
 
     fn scope() -> RuoshuiCommentFormScope {
-        RuoshuiCommentFormScope {
+        let mut scope = RuoshuiCommentFormScope {
             authenticated_user_id: "ruoshui-verified-oauth-user".into(),
             authenticated_oauth_client_id: "chatgpt-client-bound".into(),
             project: "agent:ruoshui:ruoshui-ai-os".into(),
             binding_id: "wc_pbind_abcd1234".into(),
             runner_client_id: "ruoshui-independent-canary".into(),
             preview_id: "1".repeat(32),
+            document_token: "doxcnABCDEFG12345".into(),
             original_comment_sha256: "2".repeat(64),
+            target_scope_sha256: String::new(),
             sealed_runtime_id: "RUNTIME-20261212-999".into(),
             sealed_bundle_sha: "3".repeat(40),
             exact_39_source_sha: "4".repeat(40),
-        }
+        };
+        scope.target_scope_sha256 = scope.exact_target_scope_sha256();
+        scope
+    }
+
+    #[test]
+    fn exact_target_digest_matches_original_feishu_owner() {
+        let s = scope();
+        assert_eq!(
+            s.target_scope_sha256,
+            "cdadc0123e4d18a7c3cb9cf68f1e8cd0132fde062012886ca3521892b9dc634c"
+        );
+        assert!(s.shape_valid());
     }
 
     #[test]
@@ -2905,7 +2943,19 @@ mod ruoshui_comment_form_state_tests {
             .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
             .is_err());
         wrong = s.clone();
+        wrong.document_token = "doxcnDIFFERENT1234".into();
+        wrong.target_scope_sha256 = wrong.exact_target_scope_sha256();
+        assert!(store
+            .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
+            .is_err());
+        wrong = s.clone();
         wrong.original_comment_sha256 = "e".repeat(64);
+        wrong.target_scope_sha256 = wrong.exact_target_scope_sha256();
+        assert!(store
+            .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
+            .is_err());
+        wrong = s.clone();
+        wrong.target_scope_sha256 = "e".repeat(64);
         assert!(store
             .consume_ruoshui_comment_form_state_at(&token, &wrong, true, 1001)
             .is_err());
@@ -2966,12 +3016,14 @@ mod ruoshui_comment_form_state_tests {
         for index in 1..RUOSHUI_COMMENT_FORM_MAX_PENDING {
             let mut next = s.clone();
             next.preview_id = format!("{:032x}", index);
+            next.target_scope_sha256 = next.exact_target_scope_sha256();
             store
                 .issue_ruoshui_comment_form_state_at(&next, 1001)
                 .unwrap();
         }
         let mut next = s.clone();
         next.preview_id = "f".repeat(32);
+        next.target_scope_sha256 = next.exact_target_scope_sha256();
         assert_eq!(
             store.issue_ruoshui_comment_form_state_at(&next, 1002),
             Err("RUOSHUI_COMMENT_FORM_DUPLICATE_OR_FULL")
@@ -2992,6 +3044,12 @@ mod ruoshui_comment_form_state_tests {
         );
         s = scope();
         s.original_comment_sha256 = "not-verified".into();
+        assert!(store.issue_ruoshui_comment_form_state_at(&s, 1000).is_err());
+        s = scope();
+        s.document_token = "../other-doc".into();
+        assert!(store.issue_ruoshui_comment_form_state_at(&s, 1000).is_err());
+        s = scope();
+        s.target_scope_sha256 = "0".repeat(64);
         assert!(store.issue_ruoshui_comment_form_state_at(&s, 1000).is_err());
         s = scope();
         s.sealed_bundle_sha = "Z".repeat(40);
