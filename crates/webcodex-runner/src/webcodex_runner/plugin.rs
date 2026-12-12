@@ -9,7 +9,12 @@ use super::config::{
     load_config, PluginConfig, PluginProviderConfig, RunnerConfig, ShellConfig, ShellDialect,
 };
 use super::shell::{PreparedExecutionEnvironment, PreparedShellProfileCache};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
+use std::time::{SystemTime, UNIX_EPOCH};
+use webcodex_core::plugin::{
+    validate_ruoshui_comment_private_preview, RuoshuiCommentPrivatePreview,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -30,6 +35,97 @@ use webcodex_core::plugin::{
     PLUGIN_PROTOCOL_VERSION,
 };
 use webcodex_process::ManagedChild;
+
+// Original Python Owner's existing state location, never read from user args.
+// This request is internal to the typed Server→Runner channel, not MCP or a
+// Native tool. No comment approval secret is selected or returned.
+const RUOSHUI_COMMENT_OWNER_LEDGER: &str =
+    "/home/ghrunner/.ruoshui-ai-os/state/feishu-doc-comments/owner.sqlite";
+
+fn ruoshui_comment_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn read_ruoshui_private_comment_preview(
+    preview_id: &str,
+    ledger: &Path,
+    now: u64,
+) -> Result<RuoshuiCommentPrivatePreview, &'static str> {
+    if preview_id.len() != 32
+        || !preview_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("ruoshui_comment_preview_id_invalid");
+    }
+    // No symlink in ledger or ancestor, no create-on-miss. Read-only opening
+    // preserves the existing Owner's SQLite ledger and approval state.
+    for component in ledger.ancestors() {
+        let meta = std::fs::symlink_metadata(component)
+            .map_err(|_| "ruoshui_comment_ledger_unavailable")?;
+        if meta.file_type().is_symlink() {
+            return Err("ruoshui_comment_ledger_unavailable");
+        }
+    }
+    if !ledger.is_file() {
+        return Err("ruoshui_comment_ledger_unavailable");
+    }
+    let db = Connection::open_with_flags(
+        ledger,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "ruoshui_comment_ledger_unavailable")?;
+    let mut statement = db
+        .prepare("SELECT document,content,body_sha,state,expires FROM comment_previews WHERE pid=?1")
+        .map_err(|_| "ruoshui_comment_ledger_unavailable")?;
+    let row: Option<(String, String, String, String, i64)> = statement
+        .query_row([preview_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })
+        .optional()
+        .map_err(|_| "ruoshui_comment_ledger_unavailable")?;
+    let Some((document, content, recorded_sha, state, expires)) = row else {
+        return Err("ruoshui_comment_preview_unknown");
+    };
+    if state != "PREPARED"
+        || expires <= 0
+        || now >= expires as u64
+        || (expires as u64).saturating_sub(now) > 900
+    {
+        return Err("ruoshui_comment_preview_expired_or_consumed");
+    }
+    let body_sha = format!("{:x}", Sha256::digest(format!("{document}\0{content}").as_bytes()));
+    if recorded_sha != body_sha {
+        return Err("ruoshui_comment_preview_tampered");
+    }
+    let comment_sha = format!("{:x}", Sha256::digest(content.as_bytes()));
+    let mut target = Sha256::new();
+    target.update(b"ruoshui:feishu:docx-comment\0");
+    target.update(document.as_bytes());
+    target.update(b"\0");
+    target.update(comment_sha.as_bytes());
+    target.update(b"\0");
+    target.update(preview_id.as_bytes());
+    let result = RuoshuiCommentPrivatePreview {
+        state: "PREPARED_PREVIEW_HOST_READBACK_ONLY".to_string(),
+        preview_id: preview_id.to_string(),
+        document_token: document,
+        comment_text: content,
+        comment_sha256: comment_sha,
+        target_scope_sha256: format!("{:x}", target.finalize()),
+        expires_at_unix: expires as u64,
+        identity_authority_verified: false,
+        runtime_tool_admitted: false,
+        approval_granted: false,
+        external_write_performed: false,
+    };
+    validate_ruoshui_comment_private_preview(&result)
+        .map_err(|_| "ruoshui_comment_preview_tampered")?;
+    Ok(result)
+}
 
 const PLUGIN_READER_QUEUE: usize = 16;
 const PLUGIN_WRITER_QUEUE: usize = 1;
@@ -557,6 +653,58 @@ impl PluginManager {
                         })
                     }
                     Err(error) => provider_failure_response(error),
+                }
+            }
+            PluginGatewayRequest::RuoshuiCommentPreviewRead {
+                provider_id,
+                provider_instance_id,
+                project_target,
+                preview_id,
+            } => {
+                let Some(provider) = self.resolve_provider(&provider_id, &provider_instance_id)
+                else {
+                    return stale_provider();
+                };
+                let Some(catalog) = provider.catalog.get() else {
+                    return gateway_error(
+                        PluginDispatchState::NotStarted,
+                        "ruoshui_comment_catalog_missing",
+                        "Private preview readback requires an existing frozen provider catalog",
+                    );
+                };
+                // Same original Native provider; all four comment tools must
+                // be Project-bound and the catalog must have exactly 39 tools.
+                // Source/SEALED Runtime admission remains a separate Host gate.
+                if catalog.tools().len() != 39
+                    || ![
+                        "prepare_feishu_doc_comment",
+                        "commit_feishu_doc_comment",
+                        "read_feishu_doc_comments",
+                        "reconcile_feishu_doc_comment",
+                    ]
+                    .iter()
+                    .all(|name| catalog.tool(name).is_some_and(|tool| tool.project_bound))
+                    || !provider.matches_project_target(Some(&project_target), project_registry_dir)
+                {
+                    return gateway_error(
+                        PluginDispatchState::NotStarted,
+                        "ruoshui_comment_project_or_catalog_unverified",
+                        "Private preview requires the existing exact Project-bound 39 candidate",
+                    );
+                }
+                match read_ruoshui_private_comment_preview(
+                    &preview_id,
+                    Path::new(RUOSHUI_COMMENT_OWNER_LEDGER),
+                    ruoshui_comment_now(),
+                ) {
+                    Ok(preview) => PluginGatewayResponse::success(
+                        PluginGatewayResponsePayload::RuoshuiCommentPreview { preview },
+                    ),
+                    Err(code) => gateway_error(
+                        PluginDispatchState::NotStarted,
+                        code,
+                        "Private prepared preview cannot be safely read",
+                    ),
                 }
             }
             PluginGatewayRequest::ToolsCall {
@@ -1993,3 +2141,70 @@ mod tests;
 #[cfg(test)]
 #[path = "plugin_check_tests.rs"]
 mod check_tests;
+
+#[cfg(test)]
+mod ruoshui_private_comment_preview_tests {
+    use super::*;
+
+    #[test]
+    fn existing_owner_ledger_readback_checks_body_and_expiry_without_approval_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("owner.sqlite");
+        let pid = "a".repeat(32);
+        let doc = "doxcnExistingDocument12345";
+        let content = "原始评论\n第二行完整正文";
+        let recorded = format!("{:x}", Sha256::digest(format!("{doc}\0{content}").as_bytes()));
+        {
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch("CREATE TABLE comment_previews (pid TEXT PRIMARY KEY, document TEXT NOT NULL, content TEXT NOT NULL, body_sha TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL)").unwrap();
+            db.execute(
+                "INSERT INTO comment_previews(pid,document,content,body_sha,state,expires) VALUES (?1,?2,?3,?4,'PREPARED',1500)",
+                (&pid, doc, content, &recorded),
+            ).unwrap();
+        }
+        let preview = read_ruoshui_private_comment_preview(&pid, &file, 1000).unwrap();
+        assert_eq!(preview.document_token, doc);
+        assert_eq!(preview.comment_text, content);
+        assert_eq!(preview.expires_at_unix, 1500);
+        let serialized = serde_json::to_value(&preview).unwrap();
+        for secret in ["approval_code", "salt", "approval_hash"] {
+            assert!(serialized.get(secret).is_none());
+        }
+        assert!(!preview.approval_granted);
+        assert!(!preview.runtime_tool_admitted);
+        assert!(!preview.identity_authority_verified);
+        assert!(!preview.external_write_performed);
+        assert!(read_ruoshui_private_comment_preview(&pid, &file, 1500).is_err());
+        {
+            let db = Connection::open(&file).unwrap();
+            db.execute("UPDATE comment_previews SET content='tampered' WHERE pid=?1", [&pid]).unwrap();
+        }
+        assert_eq!(
+            read_ruoshui_private_comment_preview(&pid, &file, 1000).err(),
+            Some("ruoshui_comment_preview_tampered"),
+        );
+    }
+
+    #[test]
+    fn private_ledger_readback_does_not_create_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.sqlite");
+        assert!(read_ruoshui_private_comment_preview(&"a".repeat(32), &missing, 1000).is_err());
+        assert!(!missing.exists());
+        assert!(read_ruoshui_private_comment_preview("invalid-id", &missing, 1000).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_preview_rejects_symlink_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let actual = dir.path().join("owner.sqlite");
+        Connection::open(&actual).unwrap();
+        let link = dir.path().join("linked.sqlite");
+        std::os::unix::fs::symlink(&actual, &link).unwrap();
+        assert_eq!(
+            read_ruoshui_private_comment_preview(&"a".repeat(32), &link, 1000).err(),
+            Some("ruoshui_comment_ledger_unavailable"),
+        );
+    }
+}
