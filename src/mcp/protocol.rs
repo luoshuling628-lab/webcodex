@@ -126,6 +126,56 @@ pub(super) fn ruoshui_form_response_shape(
     }
 }
 
+/// Construct the *shape* of a compliant OpenAI MCP 2026 MRTR form request.
+///
+/// The opaque requestState MUST already have been minted by the trusted Host
+/// against an independently verified exact comment preview, current SEALED
+/// Runtime and authenticated principal. Never call this with model-created
+/// data or count it as independently verified user approval.
+pub(super) fn ruoshui_comment_form_input_required(
+    state: &str,
+    preview_id: &str,
+) -> Option<Value> {
+    let lower_hex = |value: &str, len: usize| {
+        value.len() == len
+            && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    };
+    if !lower_hex(state, 64) || !lower_hex(preview_id, 32) {
+        return None;
+    }
+    Some(json!({
+        "resultType": "input_required",
+        "requestState": state,
+        "inputRequests": {
+            "confirm_comment": {
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "message": format!(
+                        "核对聊天中已经预览的飞书文档和评论内容，预览编号：{}。是否确认提交这条评论？",
+                        preview_id
+                    ),
+                    "requestedSchema": {"type": "object", "properties": {}},
+                    "_meta": {
+                        "openai/elicitation": {
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "confirm": {
+                                        "type": "boolean",
+                                        "title": "我已核对并同意提交这条评论"
+                                    }
+                                },
+                                "required": ["confirm"]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }))
+}
+
 pub(super) fn request_client_info_is_valid(params: &Value) -> bool {
     let Some(meta) = params.get("_meta").and_then(Value::as_object) else {
         return true;
