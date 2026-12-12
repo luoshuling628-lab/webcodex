@@ -1539,9 +1539,7 @@ pub(crate) async fn read_ruoshui_comment_preview_private(
         ));
     };
     let now = ruoshui_now_seconds();
-    if preview.expires_at_unix <= now
-        || preview.expires_at_unix.saturating_sub(now) > 900
-    {
+    if preview.expires_at_unix <= now || preview.expires_at_unix.saturating_sub(now) > 900 {
         return Err(GatewayError::local(
             "ruoshui_comment_private_preview_expired",
             "Prepared comment preview is no longer usable",
@@ -3219,24 +3217,37 @@ mod ruoshui_comment_private_readback_binding_tests {
 
     #[test]
     fn only_original_project_bound_readback_surfaces_are_accepted() {
-        assert!(ruoshui_private_comment_project(
-            &observation("prepare_feishu_doc_comment", "ruoshui-feishu-read", true)
-        ).is_ok());
-        assert!(ruoshui_private_comment_project(
-            &observation("reconcile_feishu_doc_comment", "ruoshui-feishu-read", true)
-        ).is_ok());
-        assert!(ruoshui_private_comment_project(
-            &observation("commit_feishu_doc_comment", "ruoshui-feishu-read", true)
-        ).is_err());
-        assert!(ruoshui_private_comment_project(
-            &observation("prepare_feishu_doc_comment", "another-provider", true)
-        ).is_err());
-        assert!(ruoshui_private_comment_project(
-            &observation("prepare_feishu_doc_comment", "ruoshui-feishu-read", false)
-        ).is_err());
-        let mut missing = observation(
-            "prepare_feishu_doc_comment", "ruoshui-feishu-read", true
-        );
+        assert!(ruoshui_private_comment_project(&observation(
+            "prepare_feishu_doc_comment",
+            "ruoshui-feishu-read",
+            true
+        ))
+        .is_ok());
+        assert!(ruoshui_private_comment_project(&observation(
+            "reconcile_feishu_doc_comment",
+            "ruoshui-feishu-read",
+            true
+        ))
+        .is_ok());
+        assert!(ruoshui_private_comment_project(&observation(
+            "commit_feishu_doc_comment",
+            "ruoshui-feishu-read",
+            true
+        ))
+        .is_err());
+        assert!(ruoshui_private_comment_project(&observation(
+            "prepare_feishu_doc_comment",
+            "another-provider",
+            true
+        ))
+        .is_err());
+        assert!(ruoshui_private_comment_project(&observation(
+            "prepare_feishu_doc_comment",
+            "ruoshui-feishu-read",
+            false
+        ))
+        .is_err());
+        let mut missing = observation("prepare_feishu_doc_comment", "ruoshui-feishu-read", true);
         missing.project = None;
         assert!(ruoshui_private_comment_project(&missing).is_err());
     }
