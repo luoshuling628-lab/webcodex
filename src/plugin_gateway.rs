@@ -60,7 +60,8 @@ pub(crate) struct PluginGatewayRuntime {
     // Server-only and volatile: a restart drops approvals rather than replaying
     // stale user decisions. The existing Owner persists effect/UNKNOWN receipts.
     ruoshui_operator_approvals: Mutex<HashMap<String, RuoshuiOperatorApproval>>,
-    // Volatile server-owned MRTR form state; never a Feishu write grant.
+    // Source-only state candidate, not active until Host has trusted preview/runtime.
+    #[cfg(test)]
     ruoshui_comment_form_states: Mutex<HashMap<String, RuoshuiCommentFormState>>,
 }
 
@@ -84,9 +85,12 @@ struct RuoshuiOperatorApproval {
 // form 'accept' into the trusted original ChatGPT action provenance receipt.
 // All scope fields must originate from independently verified Host/Owner
 // readbacks, never from ordinary model arguments.
+#[cfg(test)]
 const RUOSHUI_COMMENT_FORM_TTL_SECONDS: u64 = 180;
+#[cfg(test)]
 const RUOSHUI_COMMENT_FORM_MAX_PENDING: usize = 128;
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RuoshuiCommentFormScope {
     authenticated_user_id: String,
@@ -103,6 +107,7 @@ struct RuoshuiCommentFormScope {
     exact_39_source_sha: String,
 }
 
+#[cfg(test)]
 impl RuoshuiCommentFormScope {
     /// Matches the original Python Feishu Docx comment Owner's target scope:
     /// sha256("ruoshui:feishu:docx-comment\\0" + doc + "\\0" +
@@ -153,6 +158,7 @@ impl RuoshuiCommentFormScope {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct RuoshuiCommentFormState {
     scope: RuoshuiCommentFormScope,
@@ -160,6 +166,7 @@ struct RuoshuiCommentFormState {
     expires_at: u64,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuoshuiCommentFormTransportOutcome {
     /// Validly shaped client form answer only; NEVER an authorization.
@@ -167,6 +174,7 @@ enum RuoshuiCommentFormTransportOutcome {
     DeclinedOrCancelled,
 }
 
+#[cfg(test)]
 impl PluginGatewayRuntime {
     /// Mint the requestState only after the trusted Host independently
     /// resolves exact project/Runner/binding, a read-back original comment
