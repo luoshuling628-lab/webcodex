@@ -298,11 +298,17 @@ pub(crate) fn correlate_host_owned_s03_stage(
             }
         }
         HostModelEventKind::S03OpportunityExecution => {
-            if intent.expected_topic_binding_sha.as_deref().is_none_or(|binding| {
-                binding.len() != 40
-                    || !binding.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                    || binding == intent.binding_sha.as_str()
-            }) {
+            if intent
+                .expected_topic_binding_sha
+                .as_deref()
+                .is_none_or(|binding| {
+                    binding.len() != 40
+                        || !binding
+                            .bytes()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                        || binding == intent.binding_sha.as_str()
+                })
+            {
                 return Err("S03_HOST_OPPORTUNITY_CANONICAL_TOPIC_BINDING_UNVERIFIED");
             }
         }
