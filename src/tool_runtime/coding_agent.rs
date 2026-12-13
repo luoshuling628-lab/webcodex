@@ -1542,8 +1542,7 @@ impl ToolRuntime {
                 }
                 self.record_coding_agent_lifecycle_if_needed(&run_id).await;
                 let completed = observation.run.state == CodingAgentRunState::Completed
-                    && observation.run.execution_state
-                        == CodingAgentExecutionState::Completed;
+                    && observation.run.execution_state == CodingAgentExecutionState::Completed;
                 let mut result = ToolResult::ok(observe_projection(
                     observation,
                     self.coding_agent_runs.as_ref(),
