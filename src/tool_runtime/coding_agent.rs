@@ -749,6 +749,7 @@ impl ToolRuntime {
             project: resolved.resolved_id.clone(),
             request_id,
             binding_sha,
+            expected_topic_binding_sha,
             source_sha256: expected_source_sha256,
             provider_id: prepared.provider_id.clone(),
             runner_instance_id: prepared.client.runner_instance_id.clone(),
@@ -1471,10 +1472,18 @@ impl ToolRuntime {
                                                 let parent = ledger
                                                     .read(parent_ref)?
                                                     .ok_or("HOST_PROOF_PARENT_NOT_FOUND")?;
-                                                let topic_binding_sha =
-                                                    parent["claim"]["binding_sha"]
-                                                        .as_str()
-                                                    .ok_or("HOST_S03_TOPIC_BINDING_MISSING")?;
+                                                let topic_binding_sha = stage
+                                                    .expected_topic_binding_sha
+                                                    .as_deref()
+                                                    .ok_or("HOST_S03_CANONICAL_TOPIC_BINDING_MISSING")?;
+                                                if parent["claim"]["binding_sha"].as_str()
+                                                    != Some(topic_binding_sha)
+                                                {
+                                                    return Err(
+                                                        "HOST_S03_CANONICAL_TOPIC_BINDING_MISMATCH"
+                                                            .into(),
+                                                    );
+                                                }
                                                 let expectation =
                                                     super::host_proof::HostS03PairExpectation {
                                                         project: &fact.project,

@@ -16,6 +16,9 @@ pub(crate) struct HostOwnedS03StageIntent {
     pub(crate) installed_skill_name: String,
     pub(crate) request_id: String,
     pub(crate) binding_sha: String,
+    /// Exact canonical Topic Git blob pinned by the Host Owner before dispatch.
+    /// Opportunity must not rederive its expected binding from a signed parent.
+    pub(crate) expected_topic_binding_sha: Option<String>,
     pub(crate) source_sha256: String,
     pub(crate) project: String,
     pub(crate) provider_id: String,
@@ -288,6 +291,25 @@ pub(crate) fn correlate_host_owned_s03_stage(
     if intent.installed_skill_name != stage_skill_name {
         return Err("S03_HOST_STAGE_SKILL_IDENTITY_MISMATCH");
     }
+    match intent.stage {
+        HostModelEventKind::S03TopicExecution => {
+            if intent.expected_topic_binding_sha.is_some() {
+                return Err("S03_HOST_TOPIC_CANONICAL_PARENT_BINDING_FORBIDDEN");
+            }
+        }
+        HostModelEventKind::S03OpportunityExecution => {
+            if intent.expected_topic_binding_sha.as_deref().is_none_or(|binding| {
+                binding.len() != 40
+                    || !binding.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                    || binding == intent.binding_sha.as_str()
+            }) {
+                return Err("S03_HOST_OPPORTUNITY_CANONICAL_TOPIC_BINDING_UNVERIFIED");
+            }
+        }
+        HostModelEventKind::WechatVisualCompletion => {
+            return Err("S03_HOST_STAGE_KIND_NOT_ADMITTED");
+        }
+    }
     if !intent.activated_package_verified_by_host
         || !intent
             .installed_package_revision
@@ -503,6 +525,7 @@ mod tests {
             installed_skill_name: "ruoshui-topic-discovery".into(),
             request_id: "RPC-S03-HOST-BOUNDARY-FIXTURE".into(),
             binding_sha: "a".repeat(40),
+            expected_topic_binding_sha: None,
             source_sha256: "b".repeat(64),
             project: "agent:ruoshui-independent-canary-20261015:fixture".into(),
             provider_id: "codex".into(),
@@ -585,10 +608,38 @@ mod tests {
         );
     }
     #[test]
+    fn canonical_topic_binding_is_pinned_before_model_dispatch() {
+        let (mut intent, wire) = fixture();
+        intent.expected_topic_binding_sha = Some("c".repeat(40));
+        assert_eq!(
+            correlate_host_owned_s03_stage(&intent, &wire).unwrap_err(),
+            "S03_HOST_TOPIC_CANONICAL_PARENT_BINDING_FORBIDDEN"
+        );
+        let (mut intent, wire) = fixture();
+        intent.stage = HostModelEventKind::S03OpportunityExecution;
+        intent.installed_skill_name = "ruoshui-content-opportunity-selection".into();
+        assert_eq!(
+            correlate_host_owned_s03_stage(&intent, &wire).unwrap_err(),
+            "S03_HOST_OPPORTUNITY_CANONICAL_TOPIC_BINDING_UNVERIFIED"
+        );
+        intent.expected_topic_binding_sha = Some(intent.binding_sha.clone());
+        assert_eq!(
+            correlate_host_owned_s03_stage(&intent, &wire).unwrap_err(),
+            "S03_HOST_OPPORTUNITY_CANONICAL_TOPIC_BINDING_UNVERIFIED"
+        );
+        intent.expected_topic_binding_sha = Some("c".repeat(40));
+        assert_eq!(
+            correlate_host_owned_s03_stage(&intent, &wire).unwrap_err(),
+            "S03_HOST_PARENT_TOPIC_BYTES_UNVERIFIED"
+        );
+    }
+
+    #[test]
     fn dependent_opportunity_requires_parent_and_human_hold() {
         let (mut intent, mut wire) = fixture();
         intent.stage = HostModelEventKind::S03OpportunityExecution;
         intent.installed_skill_name = "ruoshui-content-opportunity-selection".into();
+        intent.expected_topic_binding_sha = Some("c".repeat(40));
         assert_eq!(
             correlate_host_owned_s03_stage(&intent, &wire).unwrap_err(),
             "S03_HOST_PARENT_TOPIC_BYTES_UNVERIFIED"
@@ -626,6 +677,7 @@ mod tests {
         let (mut intent, mut wire) = fixture();
         intent.stage = HostModelEventKind::S03OpportunityExecution;
         intent.installed_skill_name = "ruoshui-content-opportunity-selection".into();
+        intent.expected_topic_binding_sha = Some("c".repeat(40));
         intent.topic_parent_receipt_ref = Some("real-parent-receipt-0001".into());
         intent.exact_topic_parent_output = Some("exact topic output".into());
         intent.signed_topic_parent_model_run_id = Some("verified-parent-model-run-0001".into());
@@ -671,6 +723,7 @@ mod tests {
         let (mut intent, _) = fixture();
         intent.stage = HostModelEventKind::S03OpportunityExecution;
         intent.installed_skill_name = "ruoshui-content-opportunity-selection".into();
+        intent.expected_topic_binding_sha = Some("c".repeat(40));
         intent.topic_parent_receipt_ref = Some("real-parent-receipt-0001".into());
         intent.exact_topic_parent_output = Some("exact original Topic output".into());
         assert_eq!(
