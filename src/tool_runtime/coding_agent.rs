@@ -1457,7 +1457,44 @@ impl ToolRuntime {
                                             super::s03_host_boundary::validate_signed_topic_parent_digest(
                                                 &stage, signed_parent_sha.as_deref()
                                             ).map_err(str::to_owned)?;
-                                            ledger.issue_from_host_observation(&fact)
+                                            let reference =
+                                                ledger.issue_from_host_observation(&fact)?;
+                                            // A signed Opportunity is not eligible for
+                                            // consumption until the actual immutable pair
+                                            // can be independently reread from the private
+                                            // Host ledger and its parent/S04 scope rechecked.
+                                            // This is Server-local, never a model-facing
+                                            // signer or independent S02 attestation.
+                                            if let Some(parent_ref) =
+                                                stage.topic_parent_receipt_ref.as_deref()
+                                            {
+                                                let parent = ledger
+                                                    .read(parent_ref)?
+                                                    .ok_or("HOST_PROOF_PARENT_NOT_FOUND")?;
+                                                let topic_binding_sha = parent["claim"]
+                                                    ["binding_sha"]
+                                                    .as_str()
+                                                    .ok_or("HOST_S03_TOPIC_BINDING_MISSING")?;
+                                                let expectation =
+                                                    super::host_proof::HostS03PairExpectation {
+                                                        project: &fact.project,
+                                                        request_id: &fact.request_id,
+                                                        source_sha256: &fact.source_sha256,
+                                                        topic_binding_sha,
+                                                        opportunity_binding_sha: &fact.binding_sha,
+                                                        phase: &fact.phase,
+                                                        runtime_id: fact.runtime_id.as_deref(),
+                                                        new_chat_trigger_id: fact
+                                                            .new_chat_trigger_id
+                                                            .as_deref(),
+                                                    };
+                                                ledger.read_verified_s03_pair(
+                                                    parent_ref,
+                                                    &reference,
+                                                    &expectation,
+                                                )?;
+                                            }
+                                            Ok(reference)
                                         })
                                     {
                                         Ok(reference) => tracing::info!(
