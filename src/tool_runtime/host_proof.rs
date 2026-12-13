@@ -203,9 +203,11 @@ fn validate_observed(event: &ServerObservedModelTerminal) -> Result<(), String> 
             }
         }
         HostModelEventKind::S03OpportunityExecution => {
-            if !event.expected_topic_binding_sha.as_deref().is_some_and(|sha| {
-                git_sha(sha) && sha != event.binding_sha
-            }) {
+            if !event
+                .expected_topic_binding_sha
+                .as_deref()
+                .is_some_and(|sha| git_sha(sha) && sha != event.binding_sha)
+            {
                 return Err("HOST_PROOF_CANONICAL_TOPIC_BINDING_INVALID".into());
             }
             if !event
@@ -662,7 +664,6 @@ impl HostProofLedger {
         summary["runtime_admission_authority"] = json!(false);
         Ok(Some(summary))
     }
-
 }
 
 /// The WebCodex Server has verified this witness against its own exact
@@ -893,9 +894,8 @@ mod tests {
             } else {
                 "a".repeat(40)
             },
-            expected_topic_binding_sha:
-                (kind == HostModelEventKind::S03OpportunityExecution)
-                    .then(|| "a".repeat(40)),
+            expected_topic_binding_sha: (kind == HostModelEventKind::S03OpportunityExecution)
+                .then(|| "a".repeat(40)),
             source_sha256: "b".repeat(64),
             model_run_id: Uuid::new_v4().to_string(),
             host_action_ref: Uuid::new_v4().to_string(),
@@ -1114,14 +1114,14 @@ mod tests {
         assert_eq!(pair["opportunity_model_run_id"], opportunity.model_run_id);
         assert_eq!(pair["runtime_admission_authority"], false);
         let recovered = HostProofLedger::new(dir.clone(), [21_u8; 32])
-            .read_verified_s03_opportunity_by_run(
-                &opportunity.model_run_id,
-                &topic_event.project,
-            )
+            .read_verified_s03_opportunity_by_run(&opportunity.model_run_id, &topic_event.project)
             .unwrap()
             .unwrap();
         assert_eq!(recovered["topic_model_run_id"], topic_event.model_run_id);
-        assert_eq!(recovered["opportunity_model_run_id"], opportunity.model_run_id);
+        assert_eq!(
+            recovered["opportunity_model_run_id"],
+            opportunity.model_run_id
+        );
         assert_eq!(recovered["runtime_admission_authority"], false);
         assert_eq!(recovered["independent_s02_provenance_verified"], false);
         assert_eq!(
@@ -1192,17 +1192,22 @@ mod tests {
     }
     #[test]
     fn unsigned_or_unpinned_s03_parent_binding_is_not_signable() {
-        let dir = std::env::temp_dir().join(format!("webcodex-s03-missing-parent-{}", Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("webcodex-s03-missing-parent-{}", Uuid::new_v4()));
         let ledger = HostProofLedger::new(dir.clone(), [29_u8; 32]);
         let mut opportunity = fixture(HostModelEventKind::S03OpportunityExecution);
         opportunity.expected_topic_binding_sha = None;
         assert_eq!(
-            ledger.issue_from_host_observation(&opportunity).unwrap_err(),
+            ledger
+                .issue_from_host_observation(&opportunity)
+                .unwrap_err(),
             "HOST_PROOF_CANONICAL_TOPIC_BINDING_INVALID"
         );
         opportunity.expected_topic_binding_sha = Some(opportunity.binding_sha.clone());
         assert_eq!(
-            ledger.issue_from_host_observation(&opportunity).unwrap_err(),
+            ledger
+                .issue_from_host_observation(&opportunity)
+                .unwrap_err(),
             "HOST_PROOF_CANONICAL_TOPIC_BINDING_INVALID"
         );
         let mut topic = fixture(HostModelEventKind::S03TopicExecution);
