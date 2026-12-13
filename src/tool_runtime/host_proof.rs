@@ -1049,7 +1049,9 @@ mod tests {
             ledger
                 .read_verified_s03_pair(&topic_ref, &opportunity_ref, &forged_runtime)
                 .unwrap_err(),
-            "HOST_S03_PAIR_RUNTIME_PROVENANCE_MISMATCH"
+            // Phase is checked before any runtime-specific metadata: a
+            // candidate receipt can never be relabelled as Runtime proof.
+            "HOST_S03_PAIR_SIGNED_CLAIM_SCOPE_MISMATCH"
         );
         let mut tampered: Value =
             serde_json::from_slice(&fs::read(ledger.path_for(&opportunity_ref).unwrap()).unwrap())
