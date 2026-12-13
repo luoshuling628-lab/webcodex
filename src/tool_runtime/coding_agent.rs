@@ -1471,9 +1471,9 @@ impl ToolRuntime {
                                                 let parent = ledger
                                                     .read(parent_ref)?
                                                     .ok_or("HOST_PROOF_PARENT_NOT_FOUND")?;
-                                                let topic_binding_sha = parent["claim"]
-                                                    ["binding_sha"]
-                                                    .as_str()
+                                                let topic_binding_sha =
+                                                    parent["claim"]["binding_sha"]
+                                                        .as_str()
                                                     .ok_or("HOST_S03_TOPIC_BINDING_MISSING")?;
                                                 let expectation =
                                                     super::host_proof::HostS03PairExpectation {
