@@ -460,8 +460,7 @@ impl HostProofLedger {
         if (expected.phase == "candidate"
             && (expected.runtime_id.is_some() || expected.new_chat_trigger_id.is_some()))
             || (expected.phase == "runtime"
-                && (expected.runtime_id.is_none()
-                    || expected.new_chat_trigger_id.is_none()))
+                && (expected.runtime_id.is_none() || expected.new_chat_trigger_id.is_none()))
         {
             return Err("HOST_S03_PAIR_PHASE_EXPECTATION_INVALID".into());
         }
@@ -471,15 +470,17 @@ impl HostProofLedger {
         let opportunity = self
             .read(opportunity_ref)?
             .ok_or("HOST_S03_OPPORTUNITY_RECEIPT_NOT_FOUND")?;
-        let tc = topic
-            .get("claim")
-            .ok_or("HOST_S03_TOPIC_CLAIM_MISSING")?;
+        let tc = topic.get("claim").ok_or("HOST_S03_TOPIC_CLAIM_MISSING")?;
         let oc = opportunity
             .get("claim")
             .ok_or("HOST_S03_OPPORTUNITY_CLAIM_MISSING")?;
         for (claim, kind, binding) in [
             (tc, "s03_topic_execution", expected.topic_binding_sha),
-            (oc, "s03_opportunity_execution", expected.opportunity_binding_sha),
+            (
+                oc,
+                "s03_opportunity_execution",
+                expected.opportunity_binding_sha,
+            ),
         ] {
             if claim["contract"] != CONTRACT
                 || claim["issuer"] != ISSUER
@@ -493,7 +494,9 @@ impl HostProofLedger {
                 || claim["phase"] != expected.phase
                 || claim["model_terminal"] != "completed"
                 || !claim["model_input_sha256"].as_str().is_some_and(hex_sha256)
-                || !claim["model_output_sha256"].as_str().is_some_and(hex_sha256)
+                || !claim["model_output_sha256"]
+                    .as_str()
+                    .is_some_and(hex_sha256)
                 || !claim["package_revision"]
                     .as_str()
                     .is_some_and(valid_package_revision)
@@ -1048,10 +1051,9 @@ mod tests {
                 .unwrap_err(),
             "HOST_S03_PAIR_RUNTIME_PROVENANCE_MISMATCH"
         );
-        let mut tampered: Value = serde_json::from_slice(
-            &fs::read(ledger.path_for(&opportunity_ref).unwrap()).unwrap()
-        )
-        .unwrap();
+        let mut tampered: Value =
+            serde_json::from_slice(&fs::read(ledger.path_for(&opportunity_ref).unwrap()).unwrap())
+                .unwrap();
         tampered["claim"]["s04_human_gate"] = json!("CONFIRMED");
         fs::write(
             ledger.path_for(&opportunity_ref).unwrap(),
