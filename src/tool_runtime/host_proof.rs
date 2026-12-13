@@ -417,6 +417,163 @@ impl HostProofLedger {
     }
 }
 
+/// Read-only Server-local expectation. Every field comes from a trusted
+/// Owner/Canonical binding; a model-supplied expectation is NOT an authority.
+#[derive(Debug, Clone)]
+pub(crate) struct HostS03PairExpectation<'a> {
+    pub(crate) project: &'a str,
+    pub(crate) request_id: &'a str,
+    pub(crate) source_sha256: &'a str,
+    pub(crate) topic_binding_sha: &'a str,
+    pub(crate) opportunity_binding_sha: &'a str,
+    pub(crate) phase: &'a str,
+    pub(crate) runtime_id: Option<&'a str>,
+    pub(crate) new_chat_trigger_id: Option<&'a str>,
+}
+
+impl HostProofLedger {
+    /// Verify two *existing* HMAC-signed S03 semantic receipts as one chain.
+    ///
+    /// Reads never sign, issue, dispatch, or modify a receipt. This is a
+    /// necessary Host-local primitive for a future permission-scoped readback
+    /// endpoint; it does NOT authenticate independent S02/source ownership,
+    /// install/activate Skills, or authorize a Runtime promotion.
+    pub(crate) fn read_verified_s03_pair(
+        &self,
+        topic_ref: &str,
+        opportunity_ref: &str,
+        expected: &HostS03PairExpectation<'_>,
+    ) -> Result<Value, String> {
+        if topic_ref == opportunity_ref
+            || !receipt_ref_safe(topic_ref)
+            || !receipt_ref_safe(opportunity_ref)
+            || !expected.project.starts_with(RUOSHUI_PROJECT_PREFIX)
+            || !expected.request_id.starts_with("RPC-")
+            || !hex_sha256(expected.source_sha256)
+            || !git_sha(expected.topic_binding_sha)
+            || !git_sha(expected.opportunity_binding_sha)
+            || expected.topic_binding_sha == expected.opportunity_binding_sha
+            || !matches!(expected.phase, "candidate" | "runtime")
+        {
+            return Err("HOST_S03_PAIR_EXPECTATION_INVALID".into());
+        }
+        if (expected.phase == "candidate"
+            && (expected.runtime_id.is_some() || expected.new_chat_trigger_id.is_some()))
+            || (expected.phase == "runtime"
+                && (expected.runtime_id.is_none()
+                    || expected.new_chat_trigger_id.is_none()))
+        {
+            return Err("HOST_S03_PAIR_PHASE_EXPECTATION_INVALID".into());
+        }
+        let topic = self
+            .read(topic_ref)?
+            .ok_or("HOST_S03_TOPIC_RECEIPT_NOT_FOUND")?;
+        let opportunity = self
+            .read(opportunity_ref)?
+            .ok_or("HOST_S03_OPPORTUNITY_RECEIPT_NOT_FOUND")?;
+        let tc = topic
+            .get("claim")
+            .ok_or("HOST_S03_TOPIC_CLAIM_MISSING")?;
+        let oc = opportunity
+            .get("claim")
+            .ok_or("HOST_S03_OPPORTUNITY_CLAIM_MISSING")?;
+        for (claim, kind, binding) in [
+            (tc, "s03_topic_execution", expected.topic_binding_sha),
+            (oc, "s03_opportunity_execution", expected.opportunity_binding_sha),
+        ] {
+            if claim["contract"] != CONTRACT
+                || claim["issuer"] != ISSUER
+                || claim["identity_namespace"] != "ruoshui"
+                || claim["asset_namespace"] != "ruoshui-ai-os"
+                || claim["event_kind"] != kind
+                || claim["project"] != expected.project
+                || claim["request_id"] != expected.request_id
+                || claim["source_sha256"] != expected.source_sha256
+                || claim["binding_sha"] != binding
+                || claim["phase"] != expected.phase
+                || claim["model_terminal"] != "completed"
+                || !claim["model_input_sha256"].as_str().is_some_and(hex_sha256)
+                || !claim["model_output_sha256"].as_str().is_some_and(hex_sha256)
+                || !claim["package_revision"]
+                    .as_str()
+                    .is_some_and(valid_package_revision)
+                || !claim["model_run_id"]
+                    .as_str()
+                    .is_some_and(|id| id.len() >= 16)
+            {
+                return Err("HOST_S03_PAIR_SIGNED_CLAIM_SCOPE_MISMATCH".into());
+            }
+            if expected.phase == "runtime" {
+                if claim["runtime_id"].as_str() != expected.runtime_id
+                    || claim["new_chat_trigger_id"].as_str() != expected.new_chat_trigger_id
+                    || claim["trigger_origin"] != "CHATGPT_USER_TURN"
+                    || claim["automatic_chatgpt_dispatch_observed"] != true
+                    || claim["package_activated"] != true
+                {
+                    return Err("HOST_S03_PAIR_RUNTIME_PROVENANCE_MISMATCH".into());
+                }
+            } else if claim.get("runtime_id").is_some()
+                || claim.get("new_chat_trigger_id").is_some()
+                || claim.get("trigger_origin").is_some()
+                || claim["automatic_chatgpt_dispatch_observed"] != false
+            {
+                return Err("HOST_S03_PAIR_CANDIDATE_DISPATCH_CLAIM".into());
+            }
+        }
+        if tc.get("parent_receipt_ref").is_some()
+            || oc["parent_receipt_ref"] != topic_ref
+            || oc["prior_output_sha256"] != tc["model_output_sha256"]
+            || oc["model_run_id"] == tc["model_run_id"]
+            || oc["s04_human_gate"] != "PENDING_USER_CONFIRMATION"
+        {
+            return Err("HOST_S03_PAIR_PARENT_OR_HUMAN_HOLD_MISMATCH".into());
+        }
+        // A valid old receipt is still old. Admission readback may not treat
+        // a replay from another day as a fresh same-transaction observation.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "HOST_PROOF_CLOCK_INVALID")?
+            .as_secs() as i64;
+        let before = tc["issued_at"]
+            .as_i64()
+            .ok_or("HOST_S03_PAIR_TIMESTAMP_MISSING")?;
+        let after = oc["issued_at"]
+            .as_i64()
+            .ok_or("HOST_S03_PAIR_TIMESTAMP_MISSING")?;
+        if before > after
+            || after > now.saturating_add(60)
+            || before > now.saturating_add(60)
+            || now.saturating_sub(before) > 24 * 60 * 60
+            || now.saturating_sub(after) > 24 * 60 * 60
+        {
+            return Err("HOST_S03_PAIR_NOT_FRESH_OR_NOT_ORDERED".into());
+        }
+        // Sanitized facts only. No ledger key, MAC, private path, source body,
+        // model text, caller-asserted S02 proof, or false Runtime admission.
+        Ok(json!({
+            "evidence_class": "HOST_LOCAL_HMAC_VERIFIED_S03_STAGE_PAIR_ONLY",
+            "identity_namespace": "ruoshui",
+            "asset_namespace": "ruoshui-ai-os",
+            "project": expected.project,
+            "request_id": expected.request_id,
+            "source_sha256": expected.source_sha256,
+            "phase": expected.phase,
+            "topic_receipt_ref": topic_ref,
+            "opportunity_receipt_ref": opportunity_ref,
+            "topic_model_run_id": tc["model_run_id"],
+            "opportunity_model_run_id": oc["model_run_id"],
+            "topic_model_output_sha256": tc["model_output_sha256"],
+            "opportunity_model_output_sha256": oc["model_output_sha256"],
+            "topic_binding_sha": expected.topic_binding_sha,
+            "opportunity_binding_sha": expected.opportunity_binding_sha,
+            "s04_human_gate": "PENDING_USER_CONFIRMATION",
+            "independent_s02_provenance_verified": false,
+            "authenticated_external_readback_proven": false,
+            "runtime_admission_authority": false
+        }))
+    }
+}
+
 /// The WebCodex Server has verified this witness against its own exact
 /// authorized prompt and the authenticated, instance-pinned Runner response.
 /// It is *not* proof of a model reading or obeying a Skill.
@@ -828,6 +985,82 @@ mod tests {
             "PENDING_USER_CONFIRMATION"
         );
         assert_eq!(child["claim"]["model_terminal"], "completed");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn read_only_s03_pair_verifies_real_ledger_chain_and_rejects_wrong_scope() {
+        let dir = std::env::temp_dir().join(format!("webcodex-host-s03-pair-{}", Uuid::new_v4()));
+        let ledger = HostProofLedger::new(dir.clone(), [21_u8; 32]);
+        let topic_event = fixture(HostModelEventKind::S03TopicExecution);
+        let topic_ref = ledger.issue_from_host_observation(&topic_event).unwrap();
+        let mut opportunity = fixture(HostModelEventKind::S03OpportunityExecution);
+        opportunity.binding_sha = "e".repeat(40);
+        opportunity.parent_receipt_ref = Some(topic_ref.clone());
+        opportunity.s04_human_gate = Some("PENDING_USER_CONFIRMATION".into());
+        let opportunity_ref = ledger.issue_from_host_observation(&opportunity).unwrap();
+        let expected = HostS03PairExpectation {
+            project: &topic_event.project,
+            request_id: &topic_event.request_id,
+            source_sha256: &topic_event.source_sha256,
+            topic_binding_sha: &topic_event.binding_sha,
+            opportunity_binding_sha: &opportunity.binding_sha,
+            phase: "candidate",
+            runtime_id: None,
+            new_chat_trigger_id: None,
+        };
+        let pair = ledger
+            .read_verified_s03_pair(&topic_ref, &opportunity_ref, &expected)
+            .unwrap();
+        assert_eq!(pair["topic_model_run_id"], topic_event.model_run_id);
+        assert_eq!(pair["opportunity_model_run_id"], opportunity.model_run_id);
+        assert_eq!(pair["runtime_admission_authority"], false);
+        assert_eq!(pair["independent_s02_provenance_verified"], false);
+        assert_eq!(pair["authenticated_external_readback_proven"], false);
+        assert!(ledger
+            .read_verified_s03_pair(&opportunity_ref, &topic_ref, &expected)
+            .is_err());
+        let bad_project = HostS03PairExpectation {
+            project: "agent:ruoshui-independent-canary-20261015:foreign",
+            ..expected.clone()
+        };
+        assert_eq!(
+            ledger
+                .read_verified_s03_pair(&topic_ref, &opportunity_ref, &bad_project)
+                .unwrap_err(),
+            "HOST_S03_PAIR_SIGNED_CLAIM_SCOPE_MISMATCH"
+        );
+        let bad_topic_binding = HostS03PairExpectation {
+            topic_binding_sha: &"f".repeat(40),
+            ..expected.clone()
+        };
+        assert!(ledger
+            .read_verified_s03_pair(&topic_ref, &opportunity_ref, &bad_topic_binding)
+            .is_err());
+        let forged_runtime = HostS03PairExpectation {
+            phase: "runtime",
+            runtime_id: Some("RUNTIME-20261212-001"),
+            new_chat_trigger_id: Some("a-claimed-chat-turn-id-1234"),
+            ..expected.clone()
+        };
+        assert_eq!(
+            ledger
+                .read_verified_s03_pair(&topic_ref, &opportunity_ref, &forged_runtime)
+                .unwrap_err(),
+            "HOST_S03_PAIR_RUNTIME_PROVENANCE_MISMATCH"
+        );
+        let mut tampered: Value = serde_json::from_slice(
+            &fs::read(ledger.path_for(&opportunity_ref).unwrap()).unwrap()
+        )
+        .unwrap();
+        tampered["claim"]["s04_human_gate"] = json!("CONFIRMED");
+        fs::write(
+            ledger.path_for(&opportunity_ref).unwrap(),
+            serde_json::to_vec(&tampered).unwrap(),
+        )
+        .unwrap();
+        assert!(ledger
+            .read_verified_s03_pair(&topic_ref, &opportunity_ref, &expected)
+            .is_err());
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
