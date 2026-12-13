@@ -1541,16 +1541,27 @@ impl ToolRuntime {
                     }
                 }
                 self.record_coding_agent_lifecycle_if_needed(&run_id).await;
-                ToolResult::ok(observe_projection(
+                let completed = observation.run.state == CodingAgentRunState::Completed
+                    && observation.run.execution_state
+                        == CodingAgentExecutionState::Completed;
+                let mut result = ToolResult::ok(observe_projection(
                     observation,
                     self.coding_agent_runs.as_ref(),
                     token_reset,
-                ))
+                ));
+                if completed {
+                    attach_verified_s03_host_readback(
+                        &mut result.output,
+                        &run_id,
+                        &binding.snapshot.runtime_project_id,
+                    );
+                }
+                result
             }
             _ => {
                 let retained = self.current_retained_binding(&binding).await;
                 if runner_reports_unretained_run(&response) && retained.snapshot.state.terminal() {
-                    return ToolResult::ok(observe_projection(
+                    let mut result = ToolResult::ok(observe_projection(
                         CodingAgentObserveResult {
                             run: retained.snapshot.clone(),
                             events: Vec::new(),
@@ -1563,6 +1574,14 @@ impl ToolRuntime {
                         self.coding_agent_runs.as_ref(),
                         token_reset,
                     ));
+                    if retained.snapshot.state == CodingAgentRunState::Completed {
+                        attach_verified_s03_host_readback(
+                            &mut result.output,
+                            &run_id,
+                            &binding.snapshot.runtime_project_id,
+                        );
+                    }
+                    return result;
                 }
                 response_to_tool_error(response, Some(&run_id), &retained.snapshot)
             }
@@ -2777,6 +2796,35 @@ fn cancel_projection(run: &CodingAgentRunSnapshot) -> Value {
         "cancel_requested": !run.state.terminal(),
         "terminal": terminal_projection(run),
     })
+}
+
+/// Existing coding_agent_observe already checked the principal and exact
+/// Run authority before calling this helper. Only the Host private-key ledger
+/// is trusted, and only a sanitized candidate S03 pair can be returned.
+/// Failure never turns a generic coding-agent observation into Skill proof.
+fn attach_verified_s03_host_readback(
+    output: &mut serde_json::Value,
+    run_id: &str,
+    authorized_project: &str,
+) {
+    if !authorized_project.starts_with("agent:ruoshui-independent-canary-20261015:") {
+        return;
+    }
+    let Ok(ledger) = super::host_proof::HostProofLedger::from_server_environment() else {
+        return;
+    };
+    match ledger.read_verified_s03_opportunity_by_run(run_id, authorized_project) {
+        Ok(Some(summary)) => output["host_s03_signed_pair_readback"] = summary,
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(
+                run_id = %run_id,
+                error = %error,
+                "Host-owned S03 signed pair readback denied"
+            );
+            output["host_s03_readback_blocked"] = json!(true);
+        }
+    }
 }
 
 fn observe_projection(

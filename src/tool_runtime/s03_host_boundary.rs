@@ -415,6 +415,7 @@ pub(crate) fn correlate_host_owned_s03_stage(
         project: intent.project.clone(),
         request_id: intent.request_id.clone(),
         binding_sha: intent.binding_sha.clone(),
+        expected_topic_binding_sha: intent.expected_topic_binding_sha.clone(),
         source_sha256: intent.source_sha256.clone(),
         model_run_id: wire.run_id.clone(),
         host_action_ref: intent.host_action_ref.clone(),
