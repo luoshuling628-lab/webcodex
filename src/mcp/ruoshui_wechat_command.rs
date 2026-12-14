@@ -132,8 +132,8 @@ fn verify_at(
     }
     let outer = params.get("arguments")?.as_object()?;
     if outer.get("action").and_then(Value::as_str) != Some("call")
-        || outer.get("binding").and_then(Value::as_str) != Some(&c.binding_id)
-        || outer.get("arguments").and_then(Value::as_object).is_none_or(|a| !a.is_empty())
+        || outer.get("binding").and_then(Value::as_str) != Some(c.binding_id.as_str())
+        || outer.get("arguments").and_then(Value::as_object).map_or(true, |a| !a.is_empty())
     {
         return None;
     }
