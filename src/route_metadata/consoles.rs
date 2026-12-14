@@ -210,6 +210,16 @@ pub(super) const ROUTES: &[RouteSpec] = &[
         Edit,
         AuthMiddleware,
     ),
+    // Read-only OAuth-scoped historical task lookup, including after revoke.
+    route(
+        RuntimeConsoleRuoshuiWechatTaskReadback,
+        Post,
+        "/api/runtime-console/ruoshui-wechat-task/readback",
+        Require(SCOPE_PROJECT_READ),
+        RuntimeConsole,
+        Other,
+        AuthMiddleware,
+    ),
     route(
         RuntimeConsoleGoals,
         Post,
