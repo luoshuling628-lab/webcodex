@@ -12,6 +12,7 @@ const TOOL: &str = "archive_open_wechat_articles";
 
 pub(super) fn require_scoped_host_pregrant(
     binding: &PluginBinding,
+    binding_id: &str,
     arguments: &Value,
     auth: Option<&AuthContext>,
     enrollment: Option<&webcodex_store::WechatGrant>,
@@ -77,14 +78,35 @@ pub(super) fn require_scoped_host_pregrant(
             "Enrollment does not match the independently resolved exact Host binding",
         ));
     }
-    // Enrollment is NOT request identity. There is still no verified
-    // retry-stable key at the authenticated MCP transport ingress, and
-    // Runner enqueue UUIDs are unique per attempt. Keep this final
-    // hard denial until transport -> reservation -> Runner -> Windows
-    // ledger continuity is independently demonstrated.
+    // An external issuer must sign one logical command ID, independent of
+    // physical MCP/Runner retries. Task-local proof is set ONLY after HTTP
+    // signature verification; model tool arguments cannot populate it.
+    let command = crate::mcp::ruoshui_wechat_command::current_command().ok_or_else(|| {
+        GatewayError::local(
+            "HOST_WECHAT_STABLE_COMMAND_ID_UNAVAILABLE",
+            "No independently signed retry-stable command identity; no archive dispatched",
+        )
+    })?;
+    if command.user_id != user
+        || command.oauth_client_id != oauth
+        || command.project_id != project.canonical_id
+        || command.project_root_sha256 != project.target.root_fingerprint
+        || command.runner_id != binding.client_id
+        || command.runner_instance_id != binding.runner_instance_id
+        || command.provider_instance_id != binding.provider_instance_id
+        || command.binding_id != binding_id
+    {
+        return Err(GatewayError::local(
+            "HOST_WECHAT_COMMAND_SCOPE_MISMATCH",
+            "Signed command is not bound to this exact authenticated Plugin call",
+        ));
+    }
+    // The stable key is present, but no trusted Server reservation-to-Runner
+    // metadata relay exists. Prevent ALL effects even with a valid signature.
+    // No new task is reserved before this fence, avoiding orphan reservations.
     Err(GatewayError::local(
-        "HOST_WECHAT_STABLE_COMMAND_ID_UNAVAILABLE",
-        "No trusted retry-stable command ID; no archive dispatched",
+        "HOST_WECHAT_RUNNER_RELAY_NOT_ADMITTED",
+        "Signed command identity verified; Runtime, reservation and Runner relay remain unadmitted",
     ))
 }
 
@@ -131,6 +153,7 @@ mod tests {
     fn fixed_archive_requires_real_project_binding() {
         let e = require_scoped_host_pregrant(
             &binding(PROVIDER, TOOL, false),
+            "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ",
             &json!({}),
             Some(&managed_auth()),
             None,
@@ -143,7 +166,7 @@ mod tests {
     fn declared_project_bound_tool_with_no_project_also_fails_closed() {
         let mut target = binding(PROVIDER, TOOL, true);
         target.project = None;
-        let e = require_scoped_host_pregrant(&target, &json!({}), Some(&managed_auth()), None)
+        let e = require_scoped_host_pregrant(&target, "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ", &json!({}), Some(&managed_auth()), None)
             .expect_err("a required Project was not resolved");
         assert_eq!(e.code, "WECHAT_FIXED_PROJECT_BINDING_REQUIRED");
     }
@@ -160,7 +183,7 @@ mod tests {
             json!({"runtime_admitted":true}),
             json!({"project":"other-identity"}),
         ] {
-            let e = require_scoped_host_pregrant(&target, &argument, Some(&managed_auth()), None)
+            let e = require_scoped_host_pregrant(&target, "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ", &argument, Some(&managed_auth()), None)
                 .expect_err("nonempty arguments must be refused");
             assert_eq!(e.code, "WECHAT_FIXED_TOOL_ARGUMENTS_DENIED");
         }
@@ -169,14 +192,14 @@ mod tests {
     #[test]
     fn fixed_archive_requires_authenticated_managed_oauth() {
         let target = binding(PROVIDER, TOOL, true);
-        let e = require_scoped_host_pregrant(&target, &json!({}), None, None)
+        let e = require_scoped_host_pregrant(&target, "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ", &json!({}), None, None)
             .expect_err("missing auth");
         assert_eq!(e.code, "WECHAT_FIXED_HOST_AUTH_MISSING");
         let mut api = AuthContext::new(AuthKind::ApiToken);
         api.user_id = Some("ruoshui-authenticated-user".into());
         api.allowed_client_id = Some("chatgpt-managed-client".into());
         api.scopes.push(SCOPE_PLUGIN_INVOKE.into());
-        let e = require_scoped_host_pregrant(&target, &json!({}), Some(&api), None)
+        let e = require_scoped_host_pregrant(&target, "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ", &json!({}), Some(&api), None)
             .expect_err("API credential alone is not managed OAuth");
         assert_eq!(e.code, "WECHAT_FIXED_HOST_AUTH_MISSING");
     }
@@ -184,7 +207,7 @@ mod tests {
     #[test]
     fn fixed_archive_oauth_does_not_silently_enroll() {
         let target = binding(PROVIDER, TOOL, true);
-        let e = require_scoped_host_pregrant(&target, &json!({}), Some(&managed_auth()), None)
+        let e = require_scoped_host_pregrant(&target, "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ", &json!({}), Some(&managed_auth()), None)
             .expect_err("no Host-owned grant or stable request id exists");
         assert_eq!(e.code, "HOST_WECHAT_PREGRANT_NOT_ENROLLED");
     }
@@ -212,6 +235,7 @@ mod tests {
         let grant = enrolled();
         let err = require_scoped_host_pregrant(
             &binding(PROVIDER, TOOL, true),
+            "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ",
             &json!({}),
             Some(&managed_auth()),
             Some(&grant),
@@ -226,6 +250,7 @@ mod tests {
         grant.scope.project = "agent:other-project".into();
         let err = require_scoped_host_pregrant(
             &binding(PROVIDER, TOOL, true),
+            "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ",
             &json!({}),
             Some(&managed_auth()),
             Some(&grant),
@@ -236,6 +261,7 @@ mod tests {
         grant.scope.runner_instance = "different-runner-instance".into();
         let err = require_scoped_host_pregrant(
             &binding(PROVIDER, TOOL, true),
+            "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ",
             &json!({}),
             Some(&managed_auth()),
             Some(&grant),
@@ -246,6 +272,7 @@ mod tests {
         grant.scope.oauth_client = "other-client".into();
         let err = require_scoped_host_pregrant(
             &binding(PROVIDER, TOOL, true),
+            "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ",
             &json!({}),
             Some(&managed_auth()),
             Some(&grant),
@@ -256,6 +283,7 @@ mod tests {
         grant.scope.provider_instance = "different-provider-instance".into();
         let err = require_scoped_host_pregrant(
             &binding(PROVIDER, TOOL, true),
+            "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ",
             &json!({}),
             Some(&managed_auth()),
             Some(&grant),
@@ -272,7 +300,7 @@ mod tests {
             ("ruoshui-feishu-read", "commit_feishu_bitable_generic_write"),
             ("unrelated-provider", TOOL),
         ] {
-            require_scoped_host_pregrant(&binding(provider, tool, false), &json!({}), None, None)
+            require_scoped_host_pregrant(&binding(provider, tool, false), "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ", &json!({}), None, None)
                 .expect("unrelated tools use their existing gate");
         }
     }
