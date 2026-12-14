@@ -14,6 +14,7 @@ pub(super) fn require_scoped_host_pregrant(
     binding: &PluginBinding,
     arguments: &Value,
     auth: Option<&AuthContext>,
+    enrollment: Option<&webcodex_store::WechatGrant>,
 ) -> Result<(), GatewayError> {
     if binding.provider_id != PROVIDER || binding.tool_name != TOOL {
         return Ok(());
@@ -50,14 +51,40 @@ pub(super) fn require_scoped_host_pregrant(
             "Managed OAuth user and exact Plugin invocation scope are required",
         ));
     }
-    // WebCodex currently has no protected enrollment/revoke adapter and no
-    // proven retry-stable server command ID available to this call site.
-    // OAuth, a Plugin binding, JSON-RPC id, or each enqueue's UUID cannot
-    // prove a particular original ChatGPT user message or consent.
-    // Never allow an effectful dispatch while these prerequisites are missing.
+    // A real Console enrollment may now be loaded from the Server-owned
+    // database, but is only a narrow permission scope. Never treat a bound
+    // Plugin, OAuth token, or a model argument as proof of enrollment.
+    let (user, oauth) = auth
+        .and_then(AuthContext::managed_oauth_window_identity)
+        .expect("checked managed OAuth above");
+    let grant = enrollment.ok_or_else(|| {
+        GatewayError::local(
+            "HOST_WECHAT_PREGRANT_NOT_ENROLLED",
+            "No active, Server-owned fixed WeChat archive enrollment",
+        )
+    })?;
+    let project = binding.project.as_ref().expect("checked Project above");
+    if grant.scope.user != user
+        || grant.scope.oauth_client != oauth
+        || grant.scope.project != project.canonical_id
+        || grant.scope.root_sha256 != project.target.root_fingerprint
+        || grant.scope.runner != binding.client_id
+        || grant.scope.runner_instance != binding.runner_instance_id
+        || grant.scope.provider_instance != binding.provider_instance_id
+    {
+        return Err(GatewayError::local(
+            "HOST_WECHAT_ENROLLMENT_SCOPE_MISMATCH",
+            "Enrollment does not match the independently resolved exact Host binding",
+        ));
+    }
+    // Enrollment is NOT request identity. There is still no verified
+    // retry-stable key at the authenticated MCP transport ingress, and
+    // Runner enqueue UUIDs are unique per attempt. Keep this final
+    // hard denial until transport -> reservation -> Runner -> Windows
+    // ledger continuity is independently demonstrated.
     Err(GatewayError::local(
-        "HOST_WECHAT_PREGRANT_NOT_ENROLLED",
-        "No Host-owned revocable pregrant and durable command reservation; no archive dispatched",
+        "HOST_WECHAT_STABLE_COMMAND_ID_UNAVAILABLE",
+        "No trusted retry-stable command ID; no archive dispatched",
     ))
 }
 
@@ -106,6 +133,7 @@ mod tests {
             &binding(PROVIDER, TOOL, false),
             &json!({}),
             Some(&managed_auth()),
+            None,
         )
         .expect_err("unbound project must be refused");
         assert_eq!(e.code, "HOST_WECHAT_PROJECT_ENROLLMENT_UNAVAILABLE");
@@ -115,7 +143,7 @@ mod tests {
     fn declared_project_bound_tool_with_no_project_also_fails_closed() {
         let mut target = binding(PROVIDER, TOOL, true);
         target.project = None;
-        let e = require_scoped_host_pregrant(&target, &json!({}), Some(&managed_auth()))
+        let e = require_scoped_host_pregrant(&target, &json!({}), Some(&managed_auth()), None)
             .expect_err("a required Project was not resolved");
         assert_eq!(e.code, "WECHAT_FIXED_PROJECT_BINDING_REQUIRED");
     }
@@ -132,7 +160,7 @@ mod tests {
             json!({"runtime_admitted":true}),
             json!({"project":"other-identity"}),
         ] {
-            let e = require_scoped_host_pregrant(&target, &argument, Some(&managed_auth()))
+            let e = require_scoped_host_pregrant(&target, &argument, Some(&managed_auth()), None)
                 .expect_err("nonempty arguments must be refused");
             assert_eq!(e.code, "WECHAT_FIXED_TOOL_ARGUMENTS_DENIED");
         }
@@ -141,13 +169,13 @@ mod tests {
     #[test]
     fn fixed_archive_requires_authenticated_managed_oauth() {
         let target = binding(PROVIDER, TOOL, true);
-        let e = require_scoped_host_pregrant(&target, &json!({}), None).expect_err("missing auth");
+        let e = require_scoped_host_pregrant(&target, &json!({}), None, None).expect_err("missing auth");
         assert_eq!(e.code, "WECHAT_FIXED_HOST_AUTH_MISSING");
         let mut api = AuthContext::new(AuthKind::ApiToken);
         api.user_id = Some("ruoshui-authenticated-user".into());
         api.allowed_client_id = Some("chatgpt-managed-client".into());
         api.scopes.push(SCOPE_PLUGIN_INVOKE.into());
-        let e = require_scoped_host_pregrant(&target, &json!({}), Some(&api))
+        let e = require_scoped_host_pregrant(&target, &json!({}), Some(&api), None)
             .expect_err("API credential alone is not managed OAuth");
         assert_eq!(e.code, "WECHAT_FIXED_HOST_AUTH_MISSING");
     }
@@ -155,9 +183,64 @@ mod tests {
     #[test]
     fn fixed_archive_oauth_does_not_silently_enroll() {
         let target = binding(PROVIDER, TOOL, true);
-        let e = require_scoped_host_pregrant(&target, &json!({}), Some(&managed_auth()))
+        let e = require_scoped_host_pregrant(&target, &json!({}), Some(&managed_auth()), None)
             .expect_err("no Host-owned grant or stable request id exists");
         assert_eq!(e.code, "HOST_WECHAT_PREGRANT_NOT_ENROLLED");
+    }
+
+    fn enrolled() -> webcodex_store::WechatGrant {
+        webcodex_store::WechatGrant {
+            id: "wc_rswg_test".into(),
+            scope: webcodex_store::WechatGrantScope {
+                user: "ruoshui-authenticated-user".into(),
+                oauth_client: "chatgpt-managed-client".into(),
+                project: "agent:ruoshui-review-project".into(),
+                root_sha256: "exact-project-root".into(),
+                runner: "ruoshui-runner".into(),
+                runner_instance: "ruoshui-runner-instance".into(),
+                provider_instance: "provider-instance".into(),
+                consent_receipt: "host-consent-test".into(),
+                issued_at: 1,
+                expires_at: 100,
+            },
+        }
+    }
+
+    #[test]
+    fn enrolled_fixed_archive_still_requires_trusted_stable_command_identity() {
+        let grant = enrolled();
+        let err = require_scoped_host_pregrant(
+            &binding(PROVIDER, TOOL, true),
+            &json!({}),
+            Some(&managed_auth()),
+            Some(&grant),
+        )
+        .expect_err("grant alone cannot authorize dispatch");
+        assert_eq!(err.code, "HOST_WECHAT_STABLE_COMMAND_ID_UNAVAILABLE");
+    }
+
+    #[test]
+    fn swapped_project_or_runner_grant_cannot_pass_exact_binding_check() {
+        let mut grant = enrolled();
+        grant.scope.project = "agent:other-project".into();
+        let err = require_scoped_host_pregrant(
+            &binding(PROVIDER, TOOL, true),
+            &json!({}),
+            Some(&managed_auth()),
+            Some(&grant),
+        )
+        .expect_err("cross-Project grant must be rejected");
+        assert_eq!(err.code, "HOST_WECHAT_ENROLLMENT_SCOPE_MISMATCH");
+        let mut grant = enrolled();
+        grant.scope.runner_instance = "different-runner-instance".into();
+        let err = require_scoped_host_pregrant(
+            &binding(PROVIDER, TOOL, true),
+            &json!({}),
+            Some(&managed_auth()),
+            Some(&grant),
+        )
+        .expect_err("cross-Runner grant must be rejected");
+        assert_eq!(err.code, "HOST_WECHAT_ENROLLMENT_SCOPE_MISMATCH");
     }
 
     #[test]
@@ -168,7 +251,7 @@ mod tests {
             ("ruoshui-feishu-read", "commit_feishu_bitable_generic_write"),
             ("unrelated-provider", TOOL),
         ] {
-            require_scoped_host_pregrant(&binding(provider, tool, false), &json!({}), None)
+            require_scoped_host_pregrant(&binding(provider, tool, false), &json!({}), None, None)
                 .expect("unrelated tools use their existing gate");
         }
     }
