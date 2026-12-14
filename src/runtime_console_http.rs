@@ -43,9 +43,9 @@ mod trace;
 mod window_inventory;
 mod window_queries;
 use window_queries::*;
+mod wechat_pregrant;
 mod window_collaboration;
 mod window_labels;
-mod wechat_pregrant;
 mod workspace;
 
 use communication::{
