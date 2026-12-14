@@ -122,6 +122,10 @@ pub(crate) fn routes() -> Router {
             Router::with_path(api_path(RouteId::RuntimeConsoleRuoshuiWechatPregrantRevoke))
                 .post(wechat_pregrant::revoke),
         )
+        .push(
+            Router::with_path(api_path(RouteId::RuntimeConsoleRuoshuiWechatTaskReadback))
+                .post(wechat_pregrant::task_readback),
+        )
         .push(Router::with_path(api_path(RouteId::RuntimeConsoleGoals)).post(goals_handler))
         .push(Router::with_path(api_path(RouteId::RuntimeConsoleGoal)).post(goal_handler))
         .push(
