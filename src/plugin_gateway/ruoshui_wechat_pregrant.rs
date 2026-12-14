@@ -1,8 +1,8 @@
 //! WebCodex Server pre-dispatch fence for exactly one Ruoshui tool.
 //! Source-only candidate; this does NOT grant any remote archive capability.
-//! The actual protected enrollment, Runtime admission, stable request identity
-//! and durable reservation must be implemented and independently verified
-//! before an allowed path may be introduced.
+//! Protected enrollment is checked against the existing WebCodex SQLite,
+//! but Runtime admission, retry-stable command identity and durable cross-Host
+//! reservation are NOT connected. No allow path is admitted.
 use super::{GatewayError, PluginBinding};
 use crate::auth::{AuthContext, SCOPE_PLUGIN_INVOKE};
 use serde_json::Value;
@@ -169,7 +169,8 @@ mod tests {
     #[test]
     fn fixed_archive_requires_authenticated_managed_oauth() {
         let target = binding(PROVIDER, TOOL, true);
-        let e = require_scoped_host_pregrant(&target, &json!({}), None, None).expect_err("missing auth");
+        let e = require_scoped_host_pregrant(&target, &json!({}), None, None)
+            .expect_err("missing auth");
         assert_eq!(e.code, "WECHAT_FIXED_HOST_AUTH_MISSING");
         let mut api = AuthContext::new(AuthKind::ApiToken);
         api.user_id = Some("ruoshui-authenticated-user".into());
@@ -240,6 +241,26 @@ mod tests {
             Some(&grant),
         )
         .expect_err("cross-Runner grant must be rejected");
+        assert_eq!(err.code, "HOST_WECHAT_ENROLLMENT_SCOPE_MISMATCH");
+        let mut grant = enrolled();
+        grant.scope.oauth_client = "other-client".into();
+        let err = require_scoped_host_pregrant(
+            &binding(PROVIDER, TOOL, true),
+            &json!({}),
+            Some(&managed_auth()),
+            Some(&grant),
+        )
+        .expect_err("cross-OAuth-client grant must be rejected");
+        assert_eq!(err.code, "HOST_WECHAT_ENROLLMENT_SCOPE_MISMATCH");
+        let mut grant = enrolled();
+        grant.scope.provider_instance = "different-provider-instance".into();
+        let err = require_scoped_host_pregrant(
+            &binding(PROVIDER, TOOL, true),
+            &json!({}),
+            Some(&managed_auth()),
+            Some(&grant),
+        )
+        .expect_err("cross-Provider-instance grant must be rejected");
         assert_eq!(err.code, "HOST_WECHAT_ENROLLMENT_SCOPE_MISMATCH");
     }
 
