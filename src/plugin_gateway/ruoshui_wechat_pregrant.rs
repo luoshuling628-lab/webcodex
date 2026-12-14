@@ -129,6 +129,8 @@ mod tests {
             json!({"directory":"C:/wrong-destination"}),
             json!({"url":"https://example.invalid"}),
             json!({"request_id":"model-chosen"}),
+            json!({"runtime_admitted":true}),
+            json!({"project":"other-identity"}),
         ] {
             let e = require_scoped_host_pregrant(&target, &argument, Some(&managed_auth()))
                 .expect_err("nonempty arguments must be refused");
