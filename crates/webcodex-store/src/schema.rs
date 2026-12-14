@@ -141,6 +141,40 @@ impl Database {
         let mut conn = self.lock_connection(crate::StoreDomain::Schema);
         conn.execute_batch(
             "
+            -- Fixed Ruoshui archive pregrants are Host-owned durable state,
+            -- not general Plugin credentials or ChatGPT turn attestations.
+            CREATE TABLE IF NOT EXISTS wc_ruoshui_wechat_grants (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                oauth_client TEXT NOT NULL,
+                project TEXT NOT NULL,
+                root_sha256 TEXT NOT NULL,
+                runner TEXT NOT NULL,
+                runner_instance TEXT NOT NULL,
+                provider_instance TEXT NOT NULL,
+                consent_receipt TEXT NOT NULL,
+                issued_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER,
+                CHECK (expires_at > issued_at)
+            );
+            CREATE INDEX IF NOT EXISTS idx_ruoshui_wechat_grants_lookup
+              ON wc_ruoshui_wechat_grants (
+                user_id, oauth_client, runner, runner_instance, provider_instance
+              );
+            CREATE TABLE IF NOT EXISTS wc_ruoshui_wechat_tasks (
+                stable_key TEXT PRIMARY KEY,
+                grant_id TEXT NOT NULL REFERENCES wc_ruoshui_wechat_grants(id),
+                fingerprint TEXT NOT NULL,
+                task_id TEXT NOT NULL UNIQUE,
+                state TEXT NOT NULL
+                  CHECK (state IN ('RESERVED','DISPATCHED','UNKNOWN','COMPLETE','FAILED')),
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_ruoshui_wechat_only_one_in_flight
+              ON wc_ruoshui_wechat_tasks(grant_id)
+              WHERE state IN ('RESERVED','DISPATCHED','UNKNOWN');
             CREATE TABLE IF NOT EXISTS wc_external_observations (
                 session_id TEXT NOT NULL,
                 project TEXT NOT NULL,
