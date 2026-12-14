@@ -830,8 +830,16 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     // A normal OAuth token, JSON-RPC request id or model field never becomes
     // that proof. No production issuer/key is assumed or enrolled.
     let mut verified_ruoshui_wechat_command = None;
-    if let Some(header) = req.headers().get(ruoshui_wechat_command::HEADER) {
-        let valid = header.to_str().ok().and_then(|raw| {
+    let mut wechat_command_headers = req
+        .headers()
+        .get_all(ruoshui_wechat_command::HEADER)
+        .iter();
+    if let Some(header) = wechat_command_headers.next() {
+        // Two signed headers are ambiguous even if the first is valid.
+        let valid = if wechat_command_headers.next().is_some() {
+            None
+        } else {
+            header.to_str().ok().and_then(|raw| {
             let (user, client) = auth
                 .as_ref()
                 .and_then(crate::auth::AuthContext::managed_oauth_window_identity)?;
@@ -842,7 +850,8 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
             ruoshui_wechat_command::verify_signed_header(
                 raw, user, client, &request.method, &request.params, now,
             )
-        });
+            })
+        };
         let Some(proof) = valid else {
             let status = StatusCode::FORBIDDEN;
             guard.parsed("signed_wechat_command_invalid");
@@ -1047,19 +1056,19 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
                 scope_active_trace(
                     active_trace_id,
                     Box::pin(handle_mcp_request_for_surface(
-                    &runtime,
-                    request,
-                    auth.as_ref(),
-                    protocol_era,
-                    host_file_import_trust,
-                    window.identity.as_ref(),
-                    Some(&mut guard),
-                    Some(&mut model_ergonomics),
-                    compact_schemas,
-                    server_mcp_apps_enabled,
-                    Some(&mut tool_correlation),
-                    surface,
-                    default_project.as_deref(),
+                        &runtime,
+                        request,
+                        auth.as_ref(),
+                        protocol_era,
+                        host_file_import_trust,
+                        window.identity.as_ref(),
+                        Some(&mut guard),
+                        Some(&mut model_ergonomics),
+                        compact_schemas,
+                        server_mcp_apps_enabled,
+                        Some(&mut tool_correlation),
+                        surface,
+                        default_project.as_deref(),
                     )),
                 ),
             ),
