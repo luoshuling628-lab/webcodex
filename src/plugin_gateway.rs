@@ -1837,7 +1837,7 @@ async fn call_plugin(
     validate_json_value(&arguments, PLUGIN_MAX_ARGUMENT_BYTES, "tool arguments").map_err(|_| {
         GatewayError::local("invalid_arguments", "tool arguments exceed Plugin bounds")
     })?;
-    let observed = runtime
+    let mut observed = runtime
         .plugin_gateway
         .binding(&binding_id)
         .ok_or_else(describe_required_error)?;
@@ -1874,6 +1874,53 @@ async fn call_plugin(
             ));
         }
         Some(current.target)
+    } else if observed.provider_id == "ruoshui-source-acquisition"
+        && observed.tool_name == "archive_open_wechat_articles"
+    {
+        // Current ChatGPT Plugin surface does not expose the optional Project
+        // selector. Resolve ONLY the single actively enrolled Project from
+        // the original WebCodex Server database, never from tool arguments,
+        // guessed Identity, Browser cwd, or an unverified env switch.
+        let (user, client) = auth
+            .and_then(AuthContext::managed_oauth_window_identity)
+            .ok_or_else(|| GatewayError::local(
+                "WECHAT_HOST_OAUTH_REQUIRED",
+                "An authenticated managed OAuth user is required",
+            ))?;
+        let db = runtime.project_reference_db.as_ref().ok_or_else(|| {
+            GatewayError::local(
+                "WECHAT_HOST_DURABLE_STORE_UNAVAILABLE",
+                "Protected Host enrollment storage is unavailable",
+            )
+        })?;
+        let enrolled = db
+            .lookup_ruoshui_wechat_grant(
+                user, client,
+                &observed.client_id, &observed.runner_instance_id,
+                &observed.provider_instance_id,
+                ruoshui_now_seconds() as i64,
+            )
+            .map_err(|_| GatewayError::local(
+                "WECHAT_HOST_ENROLLMENT_READBACK_FAILED",
+                "Host grant readback failed or matched multiple Projects",
+            ))?
+            .ok_or_else(|| GatewayError::local(
+                "WECHAT_HOST_NO_ACTIVE_ENROLLMENT",
+                "No active, authenticated scoped Ruoshui WeChat Project grant",
+            ))?;
+        let verified_project = resolve_bound_project(
+            runtime, &enrolled.scope.project, &observed.client_id,
+            crate::auth::SCOPE_PROJECT_WRITE, auth,
+        ).await?;
+        if verified_project.target.root_fingerprint != enrolled.scope.root_sha256 {
+            return Err(GatewayError::local(
+                "WECHAT_HOST_PROJECT_ROOT_CHANGED",
+                "Enrolled Project root changed; grant cannot be reused",
+            ));
+        }
+        let exact_target = verified_project.target.clone();
+        observed.project = Some(verified_project);
+        Some(exact_target)
     } else {
         None
     };
