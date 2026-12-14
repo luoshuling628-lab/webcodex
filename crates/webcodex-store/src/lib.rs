@@ -64,6 +64,8 @@ mod window_operator_migration;
 pub use window_collaboration::*;
 mod project_reference;
 mod ruoshui_comment_preview;
+mod ruoshui_wechat_pregrant;
+pub use ruoshui_wechat_pregrant::{WechatGrant, WechatGrantScope, WechatTaskReservation, MAX_WECHAT_GRANT_SECONDS};
 mod schema;
 mod server_instance;
 pub use ruoshui_comment_preview::read_ruoshui_existing_comment_preview;
