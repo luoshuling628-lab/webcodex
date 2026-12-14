@@ -1867,7 +1867,7 @@ pub(crate) async fn enroll_ruoshui_wechat_host_consent(
     }
     let now=ruoshui_now_seconds() as i64;
     let expires_at = now + (valid_days as i64) * 86_400;
-    let scope=crate::WechatGrantScope {
+    let scope=webcodex_store::WechatGrantScope {
         user: user.to_owned(),
         oauth_client: oauth.to_owned(),
         project: bound.canonical_id,
