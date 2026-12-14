@@ -31,6 +31,7 @@ use webcodex_tool_contracts::PluginToolAction;
 
 pub(crate) const PLUGIN_TOOL_NAME: &str = "plugin_tool";
 mod project_binding;
+mod ruoshui_wechat_pregrant;
 use project_binding::{invocation_project, resolve_bound_project, BoundPluginProject};
 
 const MAX_PLUGIN_BINDINGS: usize = 512;
@@ -1876,6 +1877,14 @@ async fn call_plugin(
     } else {
         None
     };
+
+    // The source-only WeChat pregrant candidate is enforced at the real
+    // authenticated Server gateway BEFORE any Runner/Native dispatch.
+    // It deliberately refuses execution until protected Host enrollment,
+    // current Runtime admission and stable command dedupe are implemented.
+    ruoshui_wechat_pregrant::require_scoped_host_pregrant(
+        &observed, &arguments, auth,
+    )?;
 
     // A bound Plugin name proves which tool is being invoked, not which
     // ChatGPT Identity or real user turn authorized a generic Feishu write.
