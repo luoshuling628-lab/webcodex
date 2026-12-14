@@ -24,11 +24,23 @@ pub(super) fn require_scoped_host_pregrant(
             "The fixed WeChat archive accepts only the empty argument object",
         ));
     }
-    if !binding.schema.project_bound || binding.project.is_none() {
-        return Err(GatewayError::local(
-            "WECHAT_FIXED_PROJECT_BINDING_REQUIRED",
-            "An independently verified exact Project binding is required",
-        ));
+    if binding.project.is_none() {
+        // Current ChatGPT connector does not expose the optional Project
+        // selector and the Native tool is not projectBound. A future protected
+        // Host pregrant must uniquely select and verify its enrolled Project
+        // and Runner root. Do not infer a Project from model text or cwd.
+        let (code, message) = if binding.schema.project_bound {
+            (
+                "WECHAT_FIXED_PROJECT_BINDING_REQUIRED",
+                "The projectBound tool was not described against a verified Project",
+            )
+        } else {
+            (
+                "HOST_WECHAT_PROJECT_ENROLLMENT_UNAVAILABLE",
+                "An independently verified Host-enrolled Project cannot be resolved",
+            )
+        };
+        return Err(GatewayError::local(code, message));
     }
     if !auth.is_some_and(|a| {
         a.managed_oauth_window_identity().is_some() && a.has_scope(SCOPE_PLUGIN_INVOKE)
@@ -96,6 +108,15 @@ mod tests {
             Some(&managed_auth()),
         )
         .expect_err("unbound project must be refused");
+        assert_eq!(e.code, "HOST_WECHAT_PROJECT_ENROLLMENT_UNAVAILABLE");
+    }
+
+    #[test]
+    fn declared_project_bound_tool_with_no_project_also_fails_closed() {
+        let mut target = binding(PROVIDER, TOOL, true);
+        target.project = None;
+        let e = require_scoped_host_pregrant(&target, &json!({}), Some(&managed_auth()))
+            .expect_err("a required Project was not resolved");
         assert_eq!(e.code, "WECHAT_FIXED_PROJECT_BINDING_REQUIRED");
     }
 
