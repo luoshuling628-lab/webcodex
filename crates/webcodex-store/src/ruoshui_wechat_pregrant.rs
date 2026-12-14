@@ -30,6 +30,15 @@ pub struct WechatGrant {
 pub struct WechatTaskReservation {
     pub new: bool,
     pub task_id: String,
+    /// The state of this exact reservation at the time of the transaction.
+    /// Existing UNKNOWN/COMPLETE/FAILED must never create a second worker.
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WechatTaskReadback {
+    pub task_id: String,
+    pub state: String,
 }
 
 fn clean_id(value: &str) -> bool {
@@ -198,15 +207,15 @@ impl Database {
             |r| r.get(0),
         )?;
         anyhow::ensure!(active == 1, "WECHAT_TASK_GRANT_NOT_ACTIVE");
-        let prev: Option<(String, String)> = tx
+        let prev: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT fingerprint,task_id FROM wc_ruoshui_wechat_tasks
+                "SELECT fingerprint,task_id,state FROM wc_ruoshui_wechat_tasks
              WHERE stable_key=?1 AND grant_id=?2",
                 params![stable_key, grant],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if let Some((fingerprint, task_id)) = prev {
+        if let Some((fingerprint, task_id, state)) = prev {
             anyhow::ensure!(
                 fingerprint == request_fingerprint,
                 "WECHAT_TASK_REPLAY_COLLISION"
@@ -215,6 +224,7 @@ impl Database {
             return Ok(WechatTaskReservation {
                 new: false,
                 task_id,
+                state,
             });
         }
         let pending: i64 = tx.query_row(
@@ -232,7 +242,44 @@ impl Database {
             params![stable_key, grant, request_fingerprint, task_id, now],
         )?;
         tx.commit()?;
-        Ok(WechatTaskReservation { new: true, task_id })
+        Ok(WechatTaskReservation {
+            new: true,
+            task_id,
+            state: "RESERVED".to_string(),
+        })
+    }
+
+    /// Read-only reconciliation after a transport failure or Server restart.
+    /// Scope is taken from the independently authenticated Server OAuth user
+    /// and client. A revoked/expired grant can still read its historical tasks,
+    /// but cannot reserve or dispatch any new work. Never return a stable key.
+    pub fn read_ruoshui_wechat_task(
+        &self,
+        user: &str,
+        oauth: &str,
+        grant: &str,
+        task_id: &str,
+    ) -> anyhow::Result<Option<WechatTaskReadback>> {
+        anyhow::ensure!(
+            clean_id(user) && clean_id(oauth) && clean_id(grant) && clean_id(task_id),
+            "WECHAT_TASK_READBACK_SCOPE_INVALID"
+        );
+        let conn = self.lock_connection(StoreDomain::Core);
+        conn.query_row(
+            "SELECT t.task_id,t.state FROM wc_ruoshui_wechat_tasks t
+             JOIN wc_ruoshui_wechat_grants g ON g.id=t.grant_id
+             WHERE t.grant_id=?1 AND t.task_id=?2
+             AND g.user_id=?3 AND g.oauth_client=?4",
+            params![grant, task_id, user, oauth],
+            |r| {
+                Ok(WechatTaskReadback {
+                    task_id: r.get(0)?,
+                    state: r.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     // UNKNOWN is never silently replayed. Only a separate Owner receipt can
@@ -342,6 +389,7 @@ mod tests {
             .reserve_ruoshui_wechat_task(&id, &"a".repeat(64), &"b".repeat(64), NOW)
             .unwrap();
         assert!(first.new);
+        assert_eq!(first.state, "RESERVED");
         assert!(db
             .reconcile_ruoshui_wechat_task(&id, &first.task_id, "RESERVED", "DISPATCHED", NOW + 1)
             .unwrap());
@@ -354,19 +402,52 @@ mod tests {
             .reserve_ruoshui_wechat_task(&id, &"a".repeat(64), &"b".repeat(64), NOW + 3)
             .unwrap();
         assert!(!replay.new);
+        assert_eq!(replay.state, "UNKNOWN");
         assert_eq!(replay.task_id, first.task_id);
+        let status = db
+            .read_ruoshui_wechat_task("ruoshui-user", "chatgpt-client", &id, &first.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, "UNKNOWN");
+        assert!(db.read_ruoshui_wechat_task("other-user", "chatgpt-client", &id, &first.task_id).unwrap().is_none());
+        assert!(db.read_ruoshui_wechat_task("ruoshui-user", "other-client", &id, &first.task_id).unwrap().is_none());
         assert!(db
             .reserve_ruoshui_wechat_task(&id, &"c".repeat(64), &"d".repeat(64), NOW + 3)
             .is_err());
         assert!(db
             .reconcile_ruoshui_wechat_task(&id, &first.task_id, "UNKNOWN", "COMPLETE", NOW + 4)
             .unwrap());
+        let terminal = db
+            .reserve_ruoshui_wechat_task(&id, &"a".repeat(64), &"b".repeat(64), NOW + 5)
+            .unwrap();
+        assert!(!terminal.new);
+        assert_eq!(terminal.task_id, first.task_id);
+        assert_eq!(terminal.state, "COMPLETE");
         assert!(
             db.reserve_ruoshui_wechat_task(&id, &"c".repeat(64), &"d".repeat(64), NOW + 5)
                 .unwrap()
                 .new
         );
     }
+    #[test]
+    fn revoked_grant_does_not_erase_task_readback_or_allow_new_dispatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = open(&temp);
+        let grant = db.enroll_ruoshui_wechat_grant(&spec(), NOW).unwrap();
+        let reserved = db
+            .reserve_ruoshui_wechat_task(&grant, &"a".repeat(64), &"b".repeat(64), NOW)
+            .unwrap();
+        assert!(db.revoke_ruoshui_wechat_grant(&grant, "ruoshui-user", "chatgpt-client", NOW + 1).unwrap());
+        assert!(db.reserve_ruoshui_wechat_task(&grant, &"a".repeat(64), &"b".repeat(64), NOW + 2).is_err());
+        drop(db);
+        let db = open(&temp);
+        let existing = db
+            .read_ruoshui_wechat_task("ruoshui-user", "chatgpt-client", &grant, &reserved.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(existing.state, "RESERVED");
+    }
+
     #[test]
     fn replay_collision_and_cross_scope_fail_closed() {
         let temp = tempfile::tempdir().unwrap();
