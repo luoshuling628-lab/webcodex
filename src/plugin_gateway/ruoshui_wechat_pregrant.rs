@@ -134,7 +134,7 @@ mod tests {
                 canonical_id: "agent:ruoshui-review-project".into(),
                 target: PluginProjectTarget {
                     project_id: "ruoshui-review-project".into(),
-                    root_fingerprint: "exact-project-root".into(),
+                    root_fingerprint: "a".repeat(64),
                 },
             }),
         }
@@ -219,7 +219,7 @@ mod tests {
                 user: "ruoshui-authenticated-user".into(),
                 oauth_client: "chatgpt-managed-client".into(),
                 project: "agent:ruoshui-review-project".into(),
-                root_sha256: "exact-project-root".into(),
+                root_sha256: "a".repeat(64),
                 runner: "ruoshui-runner".into(),
                 runner_instance: "ruoshui-runner-instance".into(),
                 provider_instance: "provider-instance".into(),
@@ -290,6 +290,73 @@ mod tests {
         )
         .expect_err("cross-Provider-instance grant must be rejected");
         assert_eq!(err.code, "HOST_WECHAT_ENROLLMENT_SCOPE_MISMATCH");
+    }
+
+    #[tokio::test]
+    async fn signed_command_identity_is_checked_but_never_opens_runner_relay() {
+        let grant = enrolled();
+        let good = crate::mcp::ruoshui_wechat_command::VerifiedWechatCommand {
+            user_id: "ruoshui-authenticated-user".into(),
+            oauth_client_id: "chatgpt-managed-client".into(),
+            binding_id: "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ".into(),
+            project_id: "agent:ruoshui-review-project".into(),
+            project_root_sha256: "a".repeat(64),
+            runner_id: "ruoshui-runner".into(),
+            runner_instance_id: "ruoshui-runner-instance".into(),
+            provider_instance_id: "provider-instance".into(),
+            stable_key: "b".repeat(64),
+        };
+        let allowed_only_to_relay_fence =
+            crate::mcp::ruoshui_wechat_command::VERIFIED_WECHAT_COMMAND
+                .scope(Some(good.clone()), async {
+                    require_scoped_host_pregrant(
+                        &binding(PROVIDER, TOOL, true),
+                        "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ",
+                        &json!({}),
+                        Some(&managed_auth()),
+                        Some(&grant),
+                    )
+                    .expect_err("even genuine matching command cannot dispatch")
+                })
+                .await;
+        assert_eq!(
+            allowed_only_to_relay_fence.code,
+            "HOST_WECHAT_RUNNER_RELAY_NOT_ADMITTED"
+        );
+
+        let mut other = good.clone();
+        other.project_root_sha256 = "c".repeat(64);
+        let wrong_project =
+            crate::mcp::ruoshui_wechat_command::VERIFIED_WECHAT_COMMAND
+                .scope(Some(other), async {
+                    require_scoped_host_pregrant(
+                        &binding(PROVIDER, TOOL, true),
+                        "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ",
+                        &json!({}),
+                        Some(&managed_auth()),
+                        Some(&grant),
+                    )
+                    .expect_err("scope mismatch must deny before relay")
+                })
+                .await;
+        assert_eq!(wrong_project.code, "HOST_WECHAT_COMMAND_SCOPE_MISMATCH");
+
+        let mut other_binding = good;
+        other_binding.binding_id = "wc_pbind_BBBBBBBBBBBBBBBBBBBBQ".into();
+        let wrong_binding =
+            crate::mcp::ruoshui_wechat_command::VERIFIED_WECHAT_COMMAND
+                .scope(Some(other_binding), async {
+                    require_scoped_host_pregrant(
+                        &binding(PROVIDER, TOOL, true),
+                        "wc_pbind_AAAAAAAAAAAAAAAAAAAAAQ",
+                        &json!({}),
+                        Some(&managed_auth()),
+                        Some(&grant),
+                    )
+                    .expect_err("binding change must deny")
+                })
+                .await;
+        assert_eq!(wrong_binding.code, "HOST_WECHAT_COMMAND_SCOPE_MISMATCH");
     }
 
     #[test]
