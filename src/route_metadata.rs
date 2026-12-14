@@ -97,6 +97,7 @@ pub(crate) enum RouteId {
     RuntimeConsoleProjects,
     RuntimeConsoleRuoshuiWechatPregrantEnroll,
     RuntimeConsoleRuoshuiWechatPregrantRevoke,
+    RuntimeConsoleRuoshuiWechatTaskReadback,
     RuntimeConsoleGoals,
     RuntimeConsoleGoal,
     RuntimeConsoleExtensions,
