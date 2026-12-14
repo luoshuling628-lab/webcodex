@@ -21,6 +21,12 @@ struct EnrollInput {
 struct RevokeInput {
     grant_id: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadbackInput {
+    grant_id: String,
+    task_id: String,
+}
 
 const CONSENT: &str = "AUTHORIZE_RUOSHUI_FIXED_LOCAL_WECHAT_ARCHIVE_PREGRANT";
 const MAX_BODY: usize = 2048;
@@ -127,5 +133,40 @@ pub(super) async fn revoke(req: &mut Request, depot: &mut Depot, res: &mut Respo
             })));
         }
         Err(_) => refuse(res, StatusCode::FORBIDDEN, "REVOCATION_DENIED"),
+    }
+}
+
+/// OAuth-scoped GET-only reconciliation using POST JSON so task IDs do not
+/// appear in URL/query logs. A revoked or expired grant may be inspected by its
+/// original authenticated owner, but this path cannot dispatch or rearm work.
+#[handler]
+pub(super) async fn task_readback(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    if !same_origin(req) {
+        return refuse(res, StatusCode::FORBIDDEN, "SAME_ORIGIN_REQUIRED");
+    }
+    let Some(auth) = require_console_user(depot) else {
+        return refuse(res, StatusCode::UNAUTHORIZED, "MANAGED_OAUTH_REQUIRED");
+    };
+    let input = match read_input::<ReadbackInput>(req).await {
+        Ok(v) => v,
+        Err(code) => return refuse(res, StatusCode::BAD_REQUEST, code),
+    };
+    let Some((user, client)) = auth.managed_oauth_window_identity() else {
+        return refuse(res, StatusCode::UNAUTHORIZED, "MANAGED_OAUTH_REQUIRED");
+    };
+    let Ok(db) = depot.obtain::<Arc<Database>>().cloned() else {
+        return refuse(res, StatusCode::SERVICE_UNAVAILABLE, "HOST_STORE_UNAVAILABLE");
+    };
+    match db.read_ruoshui_wechat_task(user, client, &input.grant_id, &input.task_id) {
+        Ok(Some(record)) => res.render(Json(json!({
+            "scope":"RUOSHUI_FIXED_LOCAL_WECHAT_ARCHIVE_ONLY",
+            "task_id":record.task_id,
+            "store_state":record.state,
+            "read_only":true,
+            "new_dispatch_started":false,
+            "archive_completion_independently_verified":false
+        }))),
+        Ok(None) => refuse(res, StatusCode::NOT_FOUND, "TASK_NOT_FOUND_OR_NOT_OWNED"),
+        Err(_) => refuse(res, StatusCode::FORBIDDEN, "TASK_READBACK_DENIED"),
     }
 }
