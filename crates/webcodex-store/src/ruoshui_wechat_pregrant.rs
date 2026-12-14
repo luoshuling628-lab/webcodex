@@ -34,23 +34,36 @@ pub struct WechatTaskReservation {
 
 fn clean_id(value: &str) -> bool {
     (1..=190).contains(&value.len())
-        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'|b'.'|b':'|b'/'))
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
 }
 fn hex(value: &str, count: usize) -> bool {
-    value.len() == count && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == count
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 impl WechatGrantScope {
     fn validate(&self) -> anyhow::Result<()> {
         for value in [
-            &self.user, &self.oauth_client, &self.project, &self.runner,
-            &self.runner_instance, &self.provider_instance, &self.consent_receipt,
+            &self.user,
+            &self.oauth_client,
+            &self.project,
+            &self.runner,
+            &self.runner_instance,
+            &self.provider_instance,
+            &self.consent_receipt,
         ] {
             anyhow::ensure!(clean_id(value), "WECHAT_GRANT_SCOPE_INVALID");
         }
-        anyhow::ensure!(hex(&self.root_sha256,64), "WECHAT_GRANT_ROOT_INVALID");
-        anyhow::ensure!(self.issued_at > 0 && self.expires_at > self.issued_at
-            && self.expires_at-self.issued_at <= MAX_WECHAT_GRANT_SECONDS,
-            "WECHAT_GRANT_TIME_INVALID");
+        anyhow::ensure!(hex(&self.root_sha256, 64), "WECHAT_GRANT_ROOT_INVALID");
+        anyhow::ensure!(
+            self.issued_at > 0
+                && self.expires_at > self.issued_at
+                && self.expires_at - self.issued_at <= MAX_WECHAT_GRANT_SECONDS,
+            "WECHAT_GRANT_TIME_INVALID"
+        );
         Ok(())
     }
 }
@@ -59,27 +72,45 @@ impl Database {
     // Only an independently authenticated Host-owned consent handler may call
     // this. Model args and OAuth identity alone are not user enrollment.
     pub fn enroll_ruoshui_wechat_grant(
-        &self, scope: &WechatGrantScope, now: i64,
+        &self,
+        scope: &WechatGrantScope,
+        now: i64,
     ) -> anyhow::Result<String> {
         scope.validate()?;
-        anyhow::ensure!(now >= scope.issued_at && now < scope.expires_at, "WECHAT_GRANT_EXPIRED");
-        let mut conn=self.lock_connection(StoreDomain::Core);
-        let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let n: i64=tx.query_row(
+        anyhow::ensure!(
+            now >= scope.issued_at && now < scope.expires_at,
+            "WECHAT_GRANT_EXPIRED"
+        );
+        let mut conn = self.lock_connection(StoreDomain::Core);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n: i64 = tx.query_row(
             "SELECT COUNT(*) FROM wc_ruoshui_wechat_grants
              WHERE user_id=?1 AND oauth_client=?2 AND runner=?3
              AND revoked_at IS NULL AND expires_at>?4",
-            params![scope.user,scope.oauth_client,scope.runner,now],|r|r.get(0))?;
-        anyhow::ensure!(n==0, "WECHAT_GRANT_AMBIGUOUS_ENROLLMENT");
-        let id=format!("wc_rswg_{}",Uuid::new_v4().simple());
+            params![scope.user, scope.oauth_client, scope.runner, now],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(n == 0, "WECHAT_GRANT_AMBIGUOUS_ENROLLMENT");
+        let id = format!("wc_rswg_{}", Uuid::new_v4().simple());
         tx.execute(
             "INSERT INTO wc_ruoshui_wechat_grants
              (id,user_id,oauth_client,project,root_sha256,runner,runner_instance,
               provider_instance,consent_receipt,issued_at,expires_at,revoked_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL)",
-            params![id,scope.user,scope.oauth_client,scope.project,scope.root_sha256,
-                scope.runner,scope.runner_instance,scope.provider_instance,
-                scope.consent_receipt,scope.issued_at,scope.expires_at])?;
+            params![
+                id,
+                scope.user,
+                scope.oauth_client,
+                scope.project,
+                scope.root_sha256,
+                scope.runner,
+                scope.runner_instance,
+                scope.provider_instance,
+                scope.consent_receipt,
+                scope.issued_at,
+                scope.expires_at
+            ],
+        )?;
         tx.commit()?;
         Ok(id)
     }
@@ -87,94 +118,153 @@ impl Database {
     // Returns exactly one live enrolled Project for the authenticated user,
     // OAuth client and exact Runner/provider instance. Never guess a Project.
     pub fn lookup_ruoshui_wechat_grant(
-        &self,user:&str,oauth:&str,runner:&str,runner_instance:&str,
-        provider_instance:&str,now:i64,
+        &self,
+        user: &str,
+        oauth: &str,
+        runner: &str,
+        runner_instance: &str,
+        provider_instance: &str,
+        now: i64,
     ) -> anyhow::Result<Option<WechatGrant>> {
-        let conn=self.lock_connection(StoreDomain::Core);
-        let mut stmt=conn.prepare(
+        let conn = self.lock_connection(StoreDomain::Core);
+        let mut stmt = conn.prepare(
             "SELECT id,user_id,oauth_client,project,root_sha256,runner,runner_instance,
              provider_instance,consent_receipt,issued_at,expires_at
              FROM wc_ruoshui_wechat_grants WHERE user_id=?1 AND oauth_client=?2
              AND runner=?3 AND runner_instance=?4 AND provider_instance=?5
-             AND revoked_at IS NULL AND issued_at<=?6 AND expires_at>?6 LIMIT 2")?;
-        let found=stmt.query_map(
-            params![user,oauth,runner,runner_instance,provider_instance,now],
-            |r|Ok(WechatGrant{id:r.get(0)?,scope:WechatGrantScope{
-                user:r.get(1)?,oauth_client:r.get(2)?,project:r.get(3)?,
-                root_sha256:r.get(4)?,runner:r.get(5)?,
-                runner_instance:r.get(6)?,provider_instance:r.get(7)?,
-                consent_receipt:r.get(8)?,issued_at:r.get(9)?,expires_at:r.get(10)?,
-            }})
-        )?.collect::<rusqlite::Result<Vec<_>>>()?;
-        anyhow::ensure!(found.len()<=1,"WECHAT_GRANT_AMBIGUOUS");
+             AND revoked_at IS NULL AND issued_at<=?6 AND expires_at>?6 LIMIT 2",
+        )?;
+        let found = stmt
+            .query_map(
+                params![user, oauth, runner, runner_instance, provider_instance, now],
+                |r| {
+                    Ok(WechatGrant {
+                        id: r.get(0)?,
+                        scope: WechatGrantScope {
+                            user: r.get(1)?,
+                            oauth_client: r.get(2)?,
+                            project: r.get(3)?,
+                            root_sha256: r.get(4)?,
+                            runner: r.get(5)?,
+                            runner_instance: r.get(6)?,
+                            provider_instance: r.get(7)?,
+                            consent_receipt: r.get(8)?,
+                            issued_at: r.get(9)?,
+                            expires_at: r.get(10)?,
+                        },
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        anyhow::ensure!(found.len() <= 1, "WECHAT_GRANT_AMBIGUOUS");
         Ok(found.into_iter().next())
     }
 
     pub fn revoke_ruoshui_wechat_grant(
-        &self,id:&str,user:&str,oauth:&str,now:i64,
+        &self,
+        id: &str,
+        user: &str,
+        oauth: &str,
+        now: i64,
     ) -> anyhow::Result<bool> {
-        anyhow::ensure!(now>0,"WECHAT_GRANT_TIME_INVALID");
-        let conn=self.lock_connection(StoreDomain::Core);
+        anyhow::ensure!(now > 0, "WECHAT_GRANT_TIME_INVALID");
+        let conn = self.lock_connection(StoreDomain::Core);
         Ok(conn.execute(
             "UPDATE wc_ruoshui_wechat_grants SET revoked_at=?1 WHERE id=?2
              AND user_id=?3 AND oauth_client=?4 AND revoked_at IS NULL",
-            params![now,id,user,oauth])?==1)
+            params![now, id, user, oauth],
+        )? == 1)
     }
 
     // Key must be Host-owned, verified stable across retries (NOT a freshly
     // generated enqueue UUID and NOT a model-provided argument).
     pub fn reserve_ruoshui_wechat_task(
-        &self,grant:&str,stable_key:&str,request_fingerprint:&str,now:i64,
+        &self,
+        grant: &str,
+        stable_key: &str,
+        request_fingerprint: &str,
+        now: i64,
     ) -> anyhow::Result<WechatTaskReservation> {
-        anyhow::ensure!(hex(stable_key,64)&&hex(request_fingerprint,64),
-            "WECHAT_TASK_STABLE_KEY_MISSING");
-        let mut conn=self.lock_connection(StoreDomain::Core);
-        let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let active:i64=tx.query_row(
+        anyhow::ensure!(
+            hex(stable_key, 64) && hex(request_fingerprint, 64),
+            "WECHAT_TASK_STABLE_KEY_MISSING"
+        );
+        let mut conn = self.lock_connection(StoreDomain::Core);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active: i64 = tx.query_row(
             "SELECT COUNT(*) FROM wc_ruoshui_wechat_grants WHERE id=?1
              AND revoked_at IS NULL AND issued_at<=?2 AND expires_at>?2",
-            params![grant,now],|r|r.get(0))?;
-        anyhow::ensure!(active==1,"WECHAT_TASK_GRANT_NOT_ACTIVE");
-        let prev:Option<(String,String)>=tx.query_row(
-            "SELECT fingerprint,task_id FROM wc_ruoshui_wechat_tasks
+            params![grant, now],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(active == 1, "WECHAT_TASK_GRANT_NOT_ACTIVE");
+        let prev: Option<(String, String)> = tx
+            .query_row(
+                "SELECT fingerprint,task_id FROM wc_ruoshui_wechat_tasks
              WHERE stable_key=?1 AND grant_id=?2",
-            params![stable_key,grant],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((fingerprint,task_id))=prev {
-            anyhow::ensure!(fingerprint==request_fingerprint,"WECHAT_TASK_REPLAY_COLLISION");
+                params![stable_key, grant],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((fingerprint, task_id)) = prev {
+            anyhow::ensure!(
+                fingerprint == request_fingerprint,
+                "WECHAT_TASK_REPLAY_COLLISION"
+            );
             tx.commit()?;
-            return Ok(WechatTaskReservation{new:false,task_id});
+            return Ok(WechatTaskReservation {
+                new: false,
+                task_id,
+            });
         }
-        let pending:i64=tx.query_row(
+        let pending: i64 = tx.query_row(
             "SELECT COUNT(*) FROM wc_ruoshui_wechat_tasks
              WHERE grant_id=?1 AND state IN ('RESERVED','DISPATCHED','UNKNOWN')",
-            [grant],|r|r.get(0))?;
-        anyhow::ensure!(pending==0,"WECHAT_TASK_UNRECONCILED");
-        let task_id=Uuid::new_v4().to_string();
+            [grant],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(pending == 0, "WECHAT_TASK_UNRECONCILED");
+        let task_id = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO wc_ruoshui_wechat_tasks
              (stable_key,grant_id,fingerprint,task_id,state,created_at,updated_at)
              VALUES (?1,?2,?3,?4,'RESERVED',?5,?5)",
-            params![stable_key,grant,request_fingerprint,task_id,now])?;
+            params![stable_key, grant, request_fingerprint, task_id, now],
+        )?;
         tx.commit()?;
-        Ok(WechatTaskReservation{new:true,task_id})
+        Ok(WechatTaskReservation { new: true, task_id })
     }
 
     // UNKNOWN is never silently replayed. Only a separate Owner receipt can
     // justify the terminal COMPLETE/FAILED transition.
     pub fn reconcile_ruoshui_wechat_task(
-        &self,grant:&str,task_id:&str,prior:&str,next:&str,now:i64,
+        &self,
+        grant: &str,
+        task_id: &str,
+        prior: &str,
+        next: &str,
+        now: i64,
     ) -> anyhow::Result<bool> {
-        anyhow::ensure!(matches!((prior,next),
-            ("RESERVED","DISPATCHED")|("RESERVED","UNKNOWN")|
-            ("DISPATCHED","UNKNOWN")|("DISPATCHED","COMPLETE")|
-            ("DISPATCHED","FAILED")|("UNKNOWN","COMPLETE")|
-            ("UNKNOWN","FAILED")|("RESERVED","FAILED")),
-            "WECHAT_TASK_TRANSITION_DENIED");
-        let conn=self.lock_connection(StoreDomain::Core);
+        anyhow::ensure!(
+            matches!(
+                (prior, next),
+                ("RESERVED", "DISPATCHED")
+                    | ("RESERVED", "UNKNOWN")
+                    | ("DISPATCHED", "UNKNOWN")
+                    | ("DISPATCHED", "COMPLETE")
+                    | ("DISPATCHED", "FAILED")
+                    | ("UNKNOWN", "COMPLETE")
+                    | ("UNKNOWN", "FAILED")
+                    | ("RESERVED", "FAILED")
+            ),
+            "WECHAT_TASK_TRANSITION_DENIED"
+        );
+        let conn = self.lock_connection(StoreDomain::Core);
         Ok(conn.execute(
             "UPDATE wc_ruoshui_wechat_tasks SET state=?1,updated_at=?2
              WHERE grant_id=?3 AND task_id=?4 AND state=?5 AND updated_at<=?2",
-            params![next,now,grant,task_id,prior])?==1)
+            params![next, now, grant, task_id, prior],
+        )? == 1)
     }
 }
 
@@ -182,71 +272,146 @@ impl Database {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    const NOW:i64=1797250000;
-    fn spec()->WechatGrantScope {
-        WechatGrantScope{user:"ruoshui-user".into(),oauth_client:"chatgpt-client".into(),
-            project:"agent:ruoshui-project".into(),root_sha256:"a".repeat(64),
-            runner:"ruoshui-runner".into(),runner_instance:"runner-v1".into(),
-            provider_instance:"provider-v1".into(),consent_receipt:"real-host-consent".into(),
-            issued_at:NOW-60,expires_at:NOW+3600}
+    const NOW: i64 = 1797250000;
+    fn spec() -> WechatGrantScope {
+        WechatGrantScope {
+            user: "ruoshui-user".into(),
+            oauth_client: "chatgpt-client".into(),
+            project: "agent:ruoshui-project".into(),
+            root_sha256: "a".repeat(64),
+            runner: "ruoshui-runner".into(),
+            runner_instance: "runner-v1".into(),
+            provider_instance: "provider-v1".into(),
+            consent_receipt: "real-host-consent".into(),
+            issued_at: NOW - 60,
+            expires_at: NOW + 3600,
+        }
     }
-    fn open(t:&tempfile::TempDir)->Database {
+    fn open(t: &tempfile::TempDir) -> Database {
         Database::open(&t.path().join("webcodex.db")).unwrap()
     }
     #[test]
     fn enrollment_revocation_and_restart_are_persistent() {
-        let temp=tempfile::tempdir().unwrap();let db=open(&temp);
-        let id=db.enroll_ruoshui_wechat_grant(&spec(),NOW).unwrap();
-        assert!(db.enroll_ruoshui_wechat_grant(&spec(),NOW).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let db = open(&temp);
+        let id = db.enroll_ruoshui_wechat_grant(&spec(), NOW).unwrap();
+        assert!(db.enroll_ruoshui_wechat_grant(&spec(), NOW).is_err());
         drop(db);
-        let db=open(&temp);
-        assert_eq!(db.lookup_ruoshui_wechat_grant(
-            "ruoshui-user","chatgpt-client","ruoshui-runner","runner-v1","provider-v1",NOW)
-            .unwrap().unwrap().id,id);
-        assert!(!db.revoke_ruoshui_wechat_grant(&id,"other","chatgpt-client",NOW+1).unwrap());
-        assert!(db.revoke_ruoshui_wechat_grant(&id,"ruoshui-user","chatgpt-client",NOW+1).unwrap());
-        assert!(db.lookup_ruoshui_wechat_grant(
-            "ruoshui-user","chatgpt-client","ruoshui-runner","runner-v1","provider-v1",NOW+2)
-            .unwrap().is_none());
-        assert!(db.reserve_ruoshui_wechat_task(&id,&"a".repeat(64),&"b".repeat(64),NOW+2).is_err());
+        let db = open(&temp);
+        assert_eq!(
+            db.lookup_ruoshui_wechat_grant(
+                "ruoshui-user",
+                "chatgpt-client",
+                "ruoshui-runner",
+                "runner-v1",
+                "provider-v1",
+                NOW
+            )
+            .unwrap()
+            .unwrap()
+            .id,
+            id
+        );
+        assert!(!db
+            .revoke_ruoshui_wechat_grant(&id, "other", "chatgpt-client", NOW + 1)
+            .unwrap());
+        assert!(db
+            .revoke_ruoshui_wechat_grant(&id, "ruoshui-user", "chatgpt-client", NOW + 1)
+            .unwrap());
+        assert!(db
+            .lookup_ruoshui_wechat_grant(
+                "ruoshui-user",
+                "chatgpt-client",
+                "ruoshui-runner",
+                "runner-v1",
+                "provider-v1",
+                NOW + 2
+            )
+            .unwrap()
+            .is_none());
+        assert!(db
+            .reserve_ruoshui_wechat_task(&id, &"a".repeat(64), &"b".repeat(64), NOW + 2)
+            .is_err());
     }
     #[test]
     fn unknown_reservation_survives_restart_and_never_replays() {
-        let temp=tempfile::tempdir().unwrap();let db=open(&temp);
-        let id=db.enroll_ruoshui_wechat_grant(&spec(),NOW).unwrap();
-        let first=db.reserve_ruoshui_wechat_task(&id,&"a".repeat(64),&"b".repeat(64),NOW).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let db = open(&temp);
+        let id = db.enroll_ruoshui_wechat_grant(&spec(), NOW).unwrap();
+        let first = db
+            .reserve_ruoshui_wechat_task(&id, &"a".repeat(64), &"b".repeat(64), NOW)
+            .unwrap();
         assert!(first.new);
-        assert!(db.reconcile_ruoshui_wechat_task(&id,&first.task_id,"RESERVED","DISPATCHED",NOW+1).unwrap());
-        assert!(db.reconcile_ruoshui_wechat_task(&id,&first.task_id,"DISPATCHED","UNKNOWN",NOW+2).unwrap());
+        assert!(db
+            .reconcile_ruoshui_wechat_task(&id, &first.task_id, "RESERVED", "DISPATCHED", NOW + 1)
+            .unwrap());
+        assert!(db
+            .reconcile_ruoshui_wechat_task(&id, &first.task_id, "DISPATCHED", "UNKNOWN", NOW + 2)
+            .unwrap());
         drop(db);
-        let db=open(&temp);
-        let replay=db.reserve_ruoshui_wechat_task(&id,&"a".repeat(64),&"b".repeat(64),NOW+3).unwrap();
-        assert!(!replay.new);assert_eq!(replay.task_id,first.task_id);
-        assert!(db.reserve_ruoshui_wechat_task(&id,&"c".repeat(64),&"d".repeat(64),NOW+3).is_err());
-        assert!(db.reconcile_ruoshui_wechat_task(&id,&first.task_id,"UNKNOWN","COMPLETE",NOW+4).unwrap());
-        assert!(db.reserve_ruoshui_wechat_task(&id,&"c".repeat(64),&"d".repeat(64),NOW+5).unwrap().new);
+        let db = open(&temp);
+        let replay = db
+            .reserve_ruoshui_wechat_task(&id, &"a".repeat(64), &"b".repeat(64), NOW + 3)
+            .unwrap();
+        assert!(!replay.new);
+        assert_eq!(replay.task_id, first.task_id);
+        assert!(db
+            .reserve_ruoshui_wechat_task(&id, &"c".repeat(64), &"d".repeat(64), NOW + 3)
+            .is_err());
+        assert!(db
+            .reconcile_ruoshui_wechat_task(&id, &first.task_id, "UNKNOWN", "COMPLETE", NOW + 4)
+            .unwrap());
+        assert!(
+            db.reserve_ruoshui_wechat_task(&id, &"c".repeat(64), &"d".repeat(64), NOW + 5)
+                .unwrap()
+                .new
+        );
     }
     #[test]
     fn replay_collision_and_cross_scope_fail_closed() {
-        let temp=tempfile::tempdir().unwrap();let db=open(&temp);
-        let id=db.enroll_ruoshui_wechat_grant(&spec(),NOW).unwrap();
-        assert!(db.lookup_ruoshui_wechat_grant(
-            "ruoshui-user","other-client","ruoshui-runner","runner-v1","provider-v1",NOW)
-            .unwrap().is_none());
-        assert!(db.reserve_ruoshui_wechat_task(&id,"nothex",&"b".repeat(64),NOW).is_err());
-        db.reserve_ruoshui_wechat_task(&id,&"a".repeat(64),&"b".repeat(64),NOW).unwrap();
-        assert!(db.reserve_ruoshui_wechat_task(&id,&"a".repeat(64),&"c".repeat(64),NOW).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let db = open(&temp);
+        let id = db.enroll_ruoshui_wechat_grant(&spec(), NOW).unwrap();
+        assert!(db
+            .lookup_ruoshui_wechat_grant(
+                "ruoshui-user",
+                "other-client",
+                "ruoshui-runner",
+                "runner-v1",
+                "provider-v1",
+                NOW
+            )
+            .unwrap()
+            .is_none());
+        assert!(db
+            .reserve_ruoshui_wechat_task(&id, "nothex", &"b".repeat(64), NOW)
+            .is_err());
+        db.reserve_ruoshui_wechat_task(&id, &"a".repeat(64), &"b".repeat(64), NOW)
+            .unwrap();
+        assert!(db
+            .reserve_ruoshui_wechat_task(&id, &"a".repeat(64), &"c".repeat(64), NOW)
+            .is_err());
     }
     #[test]
     fn competing_threads_claim_only_one_worker() {
-        let temp=tempfile::tempdir().unwrap();let db=Arc::new(open(&temp));
-        let id=db.enroll_ruoshui_wechat_grant(&spec(),NOW).unwrap();
-        let threads=(0..8).map(|_|{let db=db.clone();let id=id.clone();
-            std::thread::spawn(move||db.reserve_ruoshui_wechat_task(
-                &id,&"a".repeat(64),&"b".repeat(64),NOW).unwrap())
-        }).collect::<Vec<_>>();
-        let all=threads.into_iter().map(|t|t.join().unwrap()).collect::<Vec<_>>();
-        assert_eq!(all.iter().filter(|x|x.new).count(),1);
-        assert!(all.iter().all(|x|x.task_id==all[0].task_id));
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(open(&temp));
+        let id = db.enroll_ruoshui_wechat_grant(&spec(), NOW).unwrap();
+        let threads = (0..8)
+            .map(|_| {
+                let db = db.clone();
+                let id = id.clone();
+                std::thread::spawn(move || {
+                    db.reserve_ruoshui_wechat_task(&id, &"a".repeat(64), &"b".repeat(64), NOW)
+                        .unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        let all = threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(all.iter().filter(|x| x.new).count(), 1);
+        assert!(all.iter().all(|x| x.task_id == all[0].task_id));
     }
 }
