@@ -2067,7 +2067,50 @@ async fn call_plugin(
     // authenticated Server gateway BEFORE any Runner/Native dispatch.
     // It deliberately refuses execution until protected Host enrollment,
     // current Runtime admission and stable command dedupe are implemented.
-    ruoshui_wechat_pregrant::require_scoped_host_pregrant(&observed, &arguments, auth)?;
+    // The Console grant is re-read from WebCodex's real Server database for
+    // every scoped call, including bindings that already carried a Project.
+    // This prevents a projectBound describe from bypassing enrollment and
+    // prevents any scope from being inferred from caller-supplied arguments.
+    let wechat_enrollment = if observed.provider_id == "ruoshui-source-acquisition"
+        && observed.tool_name == "archive_open_wechat_articles"
+    {
+        let (user, client) = auth
+            .and_then(AuthContext::managed_oauth_window_identity)
+            .ok_or_else(|| {
+                GatewayError::local(
+                    "WECHAT_HOST_OAUTH_REQUIRED",
+                    "Authenticated managed OAuth is required",
+                )
+            })?;
+        let db = runtime.project_reference_db.as_ref().ok_or_else(|| {
+            GatewayError::local(
+                "WECHAT_HOST_DURABLE_STORE_UNAVAILABLE",
+                "Protected Host enrollment storage is unavailable",
+            )
+        })?;
+        db.lookup_ruoshui_wechat_grant(
+            user,
+            client,
+            &observed.client_id,
+            &observed.runner_instance_id,
+            &observed.provider_instance_id,
+            ruoshui_now_seconds() as i64,
+        )
+        .map_err(|_| {
+            GatewayError::local(
+                "WECHAT_HOST_ENROLLMENT_READBACK_FAILED",
+                "Host grant readback failed or matched multiple Projects",
+            )
+        })?
+    } else {
+        None
+    };
+    ruoshui_wechat_pregrant::require_scoped_host_pregrant(
+        &observed,
+        &arguments,
+        auth,
+        wechat_enrollment.as_ref(),
+    )?;
 
     // A bound Plugin name proves which tool is being invoked, not which
     // ChatGPT Identity or real user turn authorized a generic Feishu write.
