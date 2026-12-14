@@ -51,8 +51,8 @@ pub(super) fn require_scoped_host_pregrant(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::{BoundPluginProject, PluginProjectTarget, PluginSchemaObservation};
+    use super::*;
     use crate::auth::AuthKind;
     use serde_json::json;
 
@@ -91,8 +91,11 @@ mod tests {
     #[test]
     fn fixed_archive_requires_real_project_binding() {
         let e = require_scoped_host_pregrant(
-            &binding(PROVIDER, TOOL, false), &json!({}), Some(&managed_auth()),
-        ).expect_err("unbound project must be refused");
+            &binding(PROVIDER, TOOL, false),
+            &json!({}),
+            Some(&managed_auth()),
+        )
+        .expect_err("unbound project must be refused");
         assert_eq!(e.code, "WECHAT_FIXED_PROJECT_BINDING_REQUIRED");
     }
 
@@ -106,9 +109,8 @@ mod tests {
             json!({"url":"https://example.invalid"}),
             json!({"request_id":"model-chosen"}),
         ] {
-            let e = require_scoped_host_pregrant(
-                &target, &argument, Some(&managed_auth()),
-            ).expect_err("nonempty arguments must be refused");
+            let e = require_scoped_host_pregrant(&target, &argument, Some(&managed_auth()))
+                .expect_err("nonempty arguments must be refused");
             assert_eq!(e.code, "WECHAT_FIXED_TOOL_ARGUMENTS_DENIED");
         }
     }
@@ -116,8 +118,7 @@ mod tests {
     #[test]
     fn fixed_archive_requires_authenticated_managed_oauth() {
         let target = binding(PROVIDER, TOOL, true);
-        let e = require_scoped_host_pregrant(&target, &json!({}), None)
-            .expect_err("missing auth");
+        let e = require_scoped_host_pregrant(&target, &json!({}), None).expect_err("missing auth");
         assert_eq!(e.code, "WECHAT_FIXED_HOST_AUTH_MISSING");
         let mut api = AuthContext::new(AuthKind::ApiToken);
         api.user_id = Some("ruoshui-authenticated-user".into());
@@ -131,9 +132,8 @@ mod tests {
     #[test]
     fn fixed_archive_oauth_does_not_silently_enroll() {
         let target = binding(PROVIDER, TOOL, true);
-        let e = require_scoped_host_pregrant(
-            &target, &json!({}), Some(&managed_auth()),
-        ).expect_err("no Host-owned grant or stable request id exists");
+        let e = require_scoped_host_pregrant(&target, &json!({}), Some(&managed_auth()))
+            .expect_err("no Host-owned grant or stable request id exists");
         assert_eq!(e.code, "HOST_WECHAT_PREGRANT_NOT_ENROLLED");
     }
 
@@ -145,9 +145,8 @@ mod tests {
             ("ruoshui-feishu-read", "commit_feishu_bitable_generic_write"),
             ("unrelated-provider", TOOL),
         ] {
-            require_scoped_host_pregrant(
-                &binding(provider, tool, false), &json!({}), None,
-            ).expect("unrelated tools use their existing gate");
+            require_scoped_host_pregrant(&binding(provider, tool, false), &json!({}), None)
+                .expect("unrelated tools use their existing gate");
         }
     }
 }
