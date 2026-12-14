@@ -2107,6 +2107,7 @@ async fn call_plugin(
     };
     ruoshui_wechat_pregrant::require_scoped_host_pregrant(
         &observed,
+        &binding_id,
         &arguments,
         auth,
         wechat_enrollment.as_ref(),
