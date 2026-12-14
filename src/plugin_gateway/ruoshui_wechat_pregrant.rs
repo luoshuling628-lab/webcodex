@@ -1,0 +1,153 @@
+//! WebCodex Server pre-dispatch fence for exactly one Ruoshui tool.
+//! Source-only candidate; this does NOT grant any remote archive capability.
+//! The actual protected enrollment, Runtime admission, stable request identity
+//! and durable reservation must be implemented and independently verified
+//! before an allowed path may be introduced.
+use super::{GatewayError, PluginBinding};
+use crate::auth::{AuthContext, SCOPE_PLUGIN_INVOKE};
+use serde_json::Value;
+
+const PROVIDER: &str = "ruoshui-source-acquisition";
+const TOOL: &str = "archive_open_wechat_articles";
+
+pub(super) fn require_scoped_host_pregrant(
+    binding: &PluginBinding,
+    arguments: &Value,
+    auth: Option<&AuthContext>,
+) -> Result<(), GatewayError> {
+    if binding.provider_id != PROVIDER || binding.tool_name != TOOL {
+        return Ok(());
+    }
+    if arguments.as_object().is_none_or(|value| !value.is_empty()) {
+        return Err(GatewayError::local(
+            "WECHAT_FIXED_TOOL_ARGUMENTS_DENIED",
+            "The fixed WeChat archive accepts only the empty argument object",
+        ));
+    }
+    if !binding.schema.project_bound || binding.project.is_none() {
+        return Err(GatewayError::local(
+            "WECHAT_FIXED_PROJECT_BINDING_REQUIRED",
+            "An independently verified exact Project binding is required",
+        ));
+    }
+    if !auth.is_some_and(|a| {
+        a.managed_oauth_window_identity().is_some() && a.has_scope(SCOPE_PLUGIN_INVOKE)
+    }) {
+        return Err(GatewayError::local(
+            "WECHAT_FIXED_HOST_AUTH_MISSING",
+            "Managed OAuth user and exact Plugin invocation scope are required",
+        ));
+    }
+    // WebCodex currently has no protected enrollment/revoke adapter and no
+    // proven retry-stable server command ID available to this call site.
+    // OAuth, a Plugin binding, JSON-RPC id, or each enqueue's UUID cannot
+    // prove a particular original ChatGPT user message or consent.
+    // Never allow an effectful dispatch while these prerequisites are missing.
+    Err(GatewayError::local(
+        "HOST_WECHAT_PREGRANT_NOT_ENROLLED",
+        "No Host-owned revocable pregrant and durable command reservation; no archive dispatched",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{BoundPluginProject, PluginProjectTarget, PluginSchemaObservation};
+    use crate::auth::AuthKind;
+    use serde_json::json;
+
+    fn binding(provider: &str, tool: &str, is_bound: bool) -> PluginBinding {
+        PluginBinding {
+            client_id: "ruoshui-runner".into(),
+            runner_instance_id: "ruoshui-runner-instance".into(),
+            provider_id: provider.into(),
+            provider_instance_id: "provider-instance".into(),
+            tool_name: tool.into(),
+            schema: PluginSchemaObservation {
+                project_bound: is_bound,
+                input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+                output_schema: None,
+                annotations: None,
+            },
+            project: is_bound.then(|| BoundPluginProject {
+                canonical_id: "agent:ruoshui-review-project".into(),
+                target: PluginProjectTarget {
+                    project_id: "ruoshui-review-project".into(),
+                    root_fingerprint: "exact-project-root".into(),
+                },
+            }),
+        }
+    }
+
+    fn managed_auth() -> AuthContext {
+        let mut auth = AuthContext::new(AuthKind::OAuth2Token);
+        auth.user_id = Some("ruoshui-authenticated-user".into());
+        auth.allowed_client_id = Some("chatgpt-managed-client".into());
+        auth.token_kind = Some("oauth2".into());
+        auth.scopes.push(SCOPE_PLUGIN_INVOKE.into());
+        auth
+    }
+
+    #[test]
+    fn fixed_archive_requires_real_project_binding() {
+        let e = require_scoped_host_pregrant(
+            &binding(PROVIDER, TOOL, false), &json!({}), Some(&managed_auth()),
+        ).expect_err("unbound project must be refused");
+        assert_eq!(e.code, "WECHAT_FIXED_PROJECT_BINDING_REQUIRED");
+    }
+
+    #[test]
+    fn fixed_archive_refuses_model_supplied_grant_or_redirection() {
+        let target = binding(PROVIDER, TOOL, true);
+        for argument in [
+            json!({"approved":true}),
+            json!({"host_pregrant":"signed"}),
+            json!({"directory":"C:/wrong-destination"}),
+            json!({"url":"https://example.invalid"}),
+            json!({"request_id":"model-chosen"}),
+        ] {
+            let e = require_scoped_host_pregrant(
+                &target, &argument, Some(&managed_auth()),
+            ).expect_err("nonempty arguments must be refused");
+            assert_eq!(e.code, "WECHAT_FIXED_TOOL_ARGUMENTS_DENIED");
+        }
+    }
+
+    #[test]
+    fn fixed_archive_requires_authenticated_managed_oauth() {
+        let target = binding(PROVIDER, TOOL, true);
+        let e = require_scoped_host_pregrant(&target, &json!({}), None)
+            .expect_err("missing auth");
+        assert_eq!(e.code, "WECHAT_FIXED_HOST_AUTH_MISSING");
+        let mut api = AuthContext::new(AuthKind::ApiToken);
+        api.user_id = Some("ruoshui-authenticated-user".into());
+        api.allowed_client_id = Some("chatgpt-managed-client".into());
+        api.scopes.push(SCOPE_PLUGIN_INVOKE.into());
+        let e = require_scoped_host_pregrant(&target, &json!({}), Some(&api))
+            .expect_err("API credential alone is not managed OAuth");
+        assert_eq!(e.code, "WECHAT_FIXED_HOST_AUTH_MISSING");
+    }
+
+    #[test]
+    fn fixed_archive_oauth_does_not_silently_enroll() {
+        let target = binding(PROVIDER, TOOL, true);
+        let e = require_scoped_host_pregrant(
+            &target, &json!({}), Some(&managed_auth()),
+        ).expect_err("no Host-owned grant or stable request id exists");
+        assert_eq!(e.code, "HOST_WECHAT_PREGRANT_NOT_ENROLLED");
+    }
+
+    #[test]
+    fn fixed_archive_does_not_change_other_tools() {
+        for (provider, tool) in [
+            (PROVIDER, "check_archive_job"),
+            (PROVIDER, "provider_status"),
+            ("ruoshui-feishu-read", "commit_feishu_bitable_generic_write"),
+            ("unrelated-provider", TOOL),
+        ] {
+            require_scoped_host_pregrant(
+                &binding(provider, tool, false), &json!({}), None,
+            ).expect("unrelated tools use their existing gate");
+        }
+    }
+}
