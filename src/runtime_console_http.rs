@@ -45,6 +45,7 @@ mod window_queries;
 use window_queries::*;
 mod window_collaboration;
 mod window_labels;
+mod wechat_pregrant;
 mod workspace;
 
 use communication::{
@@ -113,6 +114,14 @@ pub(crate) fn routes() -> Router {
                 .post(window_labels::set),
         )
         .push(Router::with_path(api_path(RouteId::RuntimeConsoleProjects)).post(projects))
+        .push(
+            Router::with_path(api_path(RouteId::RuntimeConsoleRuoshuiWechatPregrantEnroll))
+                .post(wechat_pregrant::enroll),
+        )
+        .push(
+            Router::with_path(api_path(RouteId::RuntimeConsoleRuoshuiWechatPregrantRevoke))
+                .post(wechat_pregrant::revoke),
+        )
         .push(Router::with_path(api_path(RouteId::RuntimeConsoleGoals)).post(goals_handler))
         .push(Router::with_path(api_path(RouteId::RuntimeConsoleGoal)).post(goal_handler))
         .push(
