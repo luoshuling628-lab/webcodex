@@ -8,6 +8,7 @@ mod http_metadata;
 mod presentation;
 mod protocol;
 mod request_policy;
+pub(crate) mod ruoshui_wechat_command;
 mod resources;
 mod response;
 pub(crate) mod tool_exposure;
@@ -824,6 +825,39 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
             return;
         }
     }
+    // A future independently trusted ChatGPT issuer may supply one signed,
+    // retry-stable logical command ID for the *fixed* Ruoshui WeChat tool.
+    // A normal OAuth token, JSON-RPC request id or model field never becomes
+    // that proof. No production issuer/key is assumed or enrolled.
+    let mut verified_ruoshui_wechat_command = None;
+    if let Some(header) = req.headers().get(ruoshui_wechat_command::HEADER) {
+        let valid = header.to_str().ok().and_then(|raw| {
+            let (user, client) = auth
+                .as_ref()
+                .and_then(crate::auth::AuthContext::managed_oauth_window_identity)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            ruoshui_wechat_command::verify_signed_header(
+                raw, user, client, &request.method, &request.params, now,
+            )
+        });
+        let Some(proof) = valid else {
+            let status = StatusCode::FORBIDDEN;
+            guard.parsed("signed_wechat_command_invalid");
+            guard.response_serialized(
+                status.as_u16(), None, Some(false), None, "signed_wechat_command_invalid",
+            );
+            res.status_code(status);
+            res.render(json_error(status, "Signed WeChat command identity was not verified"));
+            guard.handler_returned(
+                status.as_u16(), None, Some(false), None, "signed_wechat_command_invalid",
+            );
+            return;
+        };
+        verified_ruoshui_wechat_command = Some(proof);
+    }
     let window = match crate::client_window::mcp_window(
         req,
         &request.params,
@@ -1008,9 +1042,11 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
         MCP_DISPATCH_HARD_TIMEOUT,
         REQUEST_PUBLIC_ORIGIN.scope(
             crate::public_ingress_auth::entry(depot).map(|entry| entry.origin.clone()),
-            scope_active_trace(
-                active_trace_id,
-                Box::pin(handle_mcp_request_for_surface(
+            ruoshui_wechat_command::VERIFIED_WECHAT_COMMAND.scope(
+                verified_ruoshui_wechat_command,
+                scope_active_trace(
+                    active_trace_id,
+                    Box::pin(handle_mcp_request_for_surface(
                     &runtime,
                     request,
                     auth.as_ref(),
@@ -1024,7 +1060,8 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
                     Some(&mut tool_correlation),
                     surface,
                     default_project.as_deref(),
-                )),
+                    )),
+                ),
             ),
         ),
     )
