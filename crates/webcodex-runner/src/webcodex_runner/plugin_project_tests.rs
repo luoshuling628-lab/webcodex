@@ -28,7 +28,8 @@ fn request(fixture: &Fixture, target: Option<PluginProjectTarget>) -> PluginGate
         arguments: json!({"value":"bound"}),
         expected_schema: fixture.schema.clone().unwrap(),
         project_target: target,
-    }
+        wechat_fixed_command: None,
+}
 }
 
 #[test]
