@@ -174,6 +174,35 @@ fn fixed_wechat_archive_cannot_dispatch_directly_to_native_provider() {
         "wechat_fixed_archive_host_attestation_not_admitted"
     );
     assert_eq!(fixture.marker_count("call"), 0);
+
+    // Even a correctly shaped, Server-owned internal relay cannot yet
+    // reach the Native Plugin. Runtime + Host receipt are not admitted.
+    let relay = webcodex_core::plugin::WechatFixedCommandRelay {
+        grant_id: format!("wc_rswg_{}", "a".repeat(32)),
+        stable_key: "b".repeat(64),
+        request_fingerprint: "c".repeat(64),
+        project_id: "candidate-project".into(),
+        root_fingerprint: "d".repeat(64),
+        provider_instance_id: fixture.provider.provider_instance_id.clone(),
+    };
+    let response = fixture.manager.handle(PluginGatewayRequest::ToolsCall {
+        provider_id: "ruoshui-source-acquisition".into(),
+        provider_instance_id: fixture.provider.provider_instance_id.clone(),
+        name: "archive_open_wechat_articles".into(),
+        arguments: json!({}),
+        expected_schema: fixture.schema.clone().unwrap(),
+        project_target: Some(webcodex_core::plugin::PluginProjectTarget {
+            project_id: "candidate-project".into(),
+            root_fingerprint: "d".repeat(64),
+        }),
+        wechat_fixed_command: Some(relay),
+    });
+    assert_eq!(response.dispatch_state, PluginDispatchState::NotStarted);
+    assert_eq!(
+        response.error.expect("host receipt missing").code,
+        "wechat_fixed_archive_host_attestation_not_admitted"
+    );
+    assert_eq!(fixture.marker_count("call"), 0);
     fixture.manager.shutdown();
 }
 
