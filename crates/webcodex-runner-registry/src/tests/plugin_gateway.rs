@@ -524,6 +524,7 @@ async fn provider_identity_is_runner_owned_and_forwarded_exactly() {
                 name: "echo".to_string(),
                 arguments: json!({"value":"dynamic"}),
                 expected_schema: schema,
+                wechat_fixed_command: None,
             },
             Some(&alice),
             "test".to_string(),
