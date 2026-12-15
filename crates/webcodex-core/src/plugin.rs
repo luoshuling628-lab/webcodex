@@ -1759,7 +1759,7 @@ mod tests {
             name: "echo".to_string(),
             arguments: json!([]),
             expected_schema: tool().schema_observation(),
-                wechat_fixed_command: None,
+            wechat_fixed_command: None,
         };
         assert!(validate_request(&request).is_err());
     }
