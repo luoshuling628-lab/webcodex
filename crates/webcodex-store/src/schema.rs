@@ -175,6 +175,10 @@ impl Database {
             CREATE UNIQUE INDEX IF NOT EXISTS idx_ruoshui_wechat_only_one_in_flight
               ON wc_ruoshui_wechat_tasks(grant_id)
               WHERE state IN ('RESERVED','DISPATCHED','UNKNOWN');
+            -- Additive index for scoped GET-only latest-task recovery after a
+            -- lost MCP response. Does not alter existing rows or reservations.
+            CREATE INDEX IF NOT EXISTS idx_ruoshui_wechat_latest_by_grant
+              ON wc_ruoshui_wechat_tasks(grant_id,created_at DESC,updated_at DESC);
             CREATE TABLE IF NOT EXISTS wc_external_observations (
                 session_id TEXT NOT NULL,
                 project TEXT NOT NULL,
