@@ -143,6 +143,40 @@ impl Fixture {
     }
 }
 
+#[test]
+fn fixed_wechat_archive_cannot_dispatch_directly_to_native_provider() {
+    let fixture = Fixture::new("normal", 2);
+    for arguments in [json!({}), json!({"grant_id":"model-controlled"})] {
+        let response = fixture.manager.handle(PluginGatewayRequest::ToolsCall {
+            provider_id: "ruoshui-source-acquisition".into(),
+            provider_instance_id: fixture.provider.provider_instance_id.clone(),
+            name: "archive_open_wechat_articles".into(),
+            arguments,
+            expected_schema: fixture.schema.clone().expect("ready fake catalog"),
+            project_target: None,
+            wechat_fixed_command: None,
+        });
+        assert_eq!(response.dispatch_state, PluginDispatchState::NotStarted);
+        assert!(response.error.is_some(), "no Native dispatch");
+    }
+    // Even the fixed empty-argument request cannot reach a Native worker.
+    let response = fixture.manager.handle(PluginGatewayRequest::ToolsCall {
+        provider_id: "ruoshui-source-acquisition".into(),
+        provider_instance_id: fixture.provider.provider_instance_id.clone(),
+        name: "archive_open_wechat_articles".into(),
+        arguments: json!({}),
+        expected_schema: fixture.schema.clone().unwrap(),
+        project_target: None,
+        wechat_fixed_command: None,
+    });
+    assert_eq!(
+        response.error.expect("fail closed").code,
+        "wechat_fixed_archive_host_attestation_not_admitted"
+    );
+    assert_eq!(fixture.marker_count("call"), 0);
+    fixture.manager.shutdown();
+}
+
 fn current_providers(manager: &PluginManager) -> Vec<PluginProviderView> {
     let response = manager.handle(PluginGatewayRequest::ProvidersList);
     let Some(PluginGatewayResponsePayload::Providers { providers }) = response.payload else {
