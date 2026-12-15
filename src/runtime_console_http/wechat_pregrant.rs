@@ -25,7 +25,9 @@ struct RevokeInput {
 #[serde(deny_unknown_fields)]
 struct ReadbackInput {
     grant_id: String,
-    task_id: String,
+    // Omit only when recovering an RPC receipt that never returned a task ID.
+    // The response labels this as latest observation, never original-command proof.
+    task_id: Option<String>,
 }
 
 const CONSENT: &str = "AUTHORIZE_RUOSHUI_FIXED_LOCAL_WECHAT_ARCHIVE_PREGRANT";
@@ -157,11 +159,25 @@ pub(super) async fn task_readback(req: &mut Request, depot: &mut Depot, res: &mu
     let Ok(db) = depot.obtain::<Arc<Database>>().cloned() else {
         return refuse(res, StatusCode::SERVICE_UNAVAILABLE, "HOST_STORE_UNAVAILABLE");
     };
-    match db.read_ruoshui_wechat_task(user, client, &input.grant_id, &input.task_id) {
+    let mode = if input.task_id.is_some() {
+        "EXACT_TASK_ID"
+    } else {
+        "LATEST_OBSERVATION_NOT_ORIGINAL_COMMAND_PROOF"
+    };
+    let record = match input.task_id.as_deref() {
+        Some(task_id) => db.read_ruoshui_wechat_task(
+            user, client, &input.grant_id, task_id,
+        ),
+        None => db.read_ruoshui_wechat_latest_task(
+            user, client, &input.grant_id,
+        ),
+    };
+    match record {
         Ok(Some(record)) => res.render(Json(json!({
             "scope":"RUOSHUI_FIXED_LOCAL_WECHAT_ARCHIVE_ONLY",
             "task_id":record.task_id,
             "store_state":record.state,
+            "observation_mode":mode,
             "read_only":true,
             "new_dispatch_started":false,
             "archive_completion_independently_verified":false
