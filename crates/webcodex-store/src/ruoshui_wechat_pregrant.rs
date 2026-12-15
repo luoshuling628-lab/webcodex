@@ -604,6 +604,42 @@ mod tests {
     }
 
     #[test]
+    fn competing_independent_sqlite_connections_claim_one_runner_lease() {
+        use std::sync::{Arc, Barrier};
+        let temp = tempfile::tempdir().unwrap();
+        let db = open(&temp);
+        let first_grant = db.enroll_ruoshui_wechat_grant(&spec(), NOW).unwrap();
+        let mut other = spec();
+        other.user = "independent-other-user".into();
+        other.project = "agent:other-project".into();
+        let other_grant = db.enroll_ruoshui_wechat_grant(&other, NOW).unwrap();
+        drop(db);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let handles = [first_grant, other_grant]
+            .into_iter()
+            .enumerate()
+            .map(|(i, grant)| {
+                let barrier = barrier.clone();
+                let path = temp.path().join("webcodex.db");
+                std::thread::spawn(move || {
+                    let database = Database::open(&path).unwrap();
+                    barrier.wait();
+                    database.reserve_ruoshui_wechat_task(
+                        &grant, &format!("{:064x}", i + 1),
+                        &format!("{:064x}", i + 11), NOW,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let results = handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+        let rejected = results.into_iter().find_map(Result::err).unwrap();
+        assert!(format!("{rejected:#}").contains("WECHAT_RUNNER_ARCHIVE_UNRECONCILED"));
+    }
+
+    #[test]
     fn competing_threads_claim_only_one_worker() {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(open(&temp));
