@@ -2189,7 +2189,8 @@ async fn call_plugin(
             arguments,
             expected_schema: observed.schema,
             project_target,
-        },
+            wechat_fixed_command: None,
+},
         auth,
     )
     .await
