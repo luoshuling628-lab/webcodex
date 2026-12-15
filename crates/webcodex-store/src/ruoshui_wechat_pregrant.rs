@@ -291,6 +291,36 @@ impl Database {
         .map_err(Into::into)
     }
 
+    /// GET-only recovery for an RPC response lost before the caller learned
+    /// the task ID. This is the *latest observed task*, NOT a cryptographic
+    /// attribution to a particular chat message; no key or payload is returned.
+    /// Owner-scoped read survives expiration/revocation. Never reserves work.
+    pub fn read_ruoshui_wechat_latest_task(
+        &self,
+        user: &str,
+        oauth: &str,
+        grant: &str,
+    ) -> anyhow::Result<Option<WechatTaskReadback>> {
+        anyhow::ensure!(
+            clean_id(user) && clean_id(oauth) && clean_id(grant),
+            "WECHAT_TASK_READBACK_SCOPE_INVALID"
+        );
+        let conn = self.lock_connection(StoreDomain::Core);
+        conn.query_row(
+            "SELECT t.task_id,t.state FROM wc_ruoshui_wechat_tasks t
+             JOIN wc_ruoshui_wechat_grants g ON g.id=t.grant_id
+             WHERE t.grant_id=?1 AND g.user_id=?2 AND g.oauth_client=?3
+             ORDER BY t.created_at DESC,t.updated_at DESC,t.task_id DESC LIMIT 1",
+            params![grant, user, oauth],
+            |r| Ok(WechatTaskReadback {
+                task_id: r.get(0)?,
+                state: r.get(1)?,
+            }),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     // UNKNOWN is never silently replayed. Only a separate Owner receipt can
     // justify the terminal COMPLETE/FAILED transition.
     pub fn reconcile_ruoshui_wechat_task(
@@ -455,6 +485,43 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(existing.state, "RESERVED");
+    }
+
+    #[test]
+    fn latest_owner_scoped_readback_recovers_a_lost_task_id_without_dispatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = open(&temp);
+        let grant = db.enroll_ruoshui_wechat_grant(&spec(), NOW).unwrap();
+        assert!(db.read_ruoshui_wechat_latest_task("ruoshui-user", "chatgpt-client", &grant).unwrap().is_none());
+        let first = db.reserve_ruoshui_wechat_task(
+            &grant, &"a".repeat(64), &"b".repeat(64), NOW
+        ).unwrap();
+        assert!(db.read_ruoshui_wechat_latest_task(
+            "other-user", "chatgpt-client", &grant
+        ).unwrap().is_none());
+        assert!(db.read_ruoshui_wechat_latest_task(
+            "ruoshui-user", "other-client", &grant
+        ).unwrap().is_none());
+        assert!(db.reconcile_ruoshui_wechat_task(
+            &grant, &first.task_id, "RESERVED", "UNKNOWN", NOW + 1
+        ).unwrap());
+        drop(db);
+        let db = open(&temp);
+        let read = db.read_ruoshui_wechat_latest_task(
+            "ruoshui-user", "chatgpt-client", &grant
+        ).unwrap().unwrap();
+        assert_eq!(read.task_id, first.task_id);
+        assert_eq!(read.state, "UNKNOWN");
+        assert!(db.revoke_ruoshui_wechat_grant(
+            &grant, "ruoshui-user", "chatgpt-client", NOW + 2
+        ).unwrap());
+        let after_revoke = db.read_ruoshui_wechat_latest_task(
+            "ruoshui-user", "chatgpt-client", &grant
+        ).unwrap().unwrap();
+        assert_eq!(after_revoke.task_id, first.task_id);
+        assert!(db.reserve_ruoshui_wechat_task(
+            &grant, &"c".repeat(64), &"d".repeat(64), NOW + 3
+        ).is_err());
     }
 
     #[test]
