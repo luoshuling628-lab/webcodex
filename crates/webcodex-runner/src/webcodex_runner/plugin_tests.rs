@@ -122,7 +122,8 @@ impl Fixture {
             name: "echo".to_string(),
             arguments,
             expected_schema: self.schema.clone().expect("ready fixture schema"),
-        })
+            wechat_fixed_command: None,
+})
     }
 
     fn marker_count(&self, value: &str) -> usize {
@@ -274,7 +275,8 @@ fn python_raw_plugin_admission_and_call() {
             arguments,
             expected_schema: tools[0].schema_observation(),
             project_target: None,
-        })
+            wechat_fixed_command: None,
+})
     };
     for text in ["hello", "中文😀\n", &"😀".repeat(4096)] {
         let response = call(json!({"text": text}));
@@ -780,7 +782,8 @@ fn runner_real_process_plugin_shutdown_terminates_process_tree_while_effectful_s
             name: "echo".to_string(),
             arguments,
             expected_schema: schema,
-        });
+            wechat_fixed_command: None,
+});
         let _ = sender.send(response);
     });
 
@@ -926,7 +929,8 @@ fn provider_busy_is_not_started() {
             name: "echo".to_string(),
             arguments: json!({"value":"first"}),
             expected_schema: schema,
-        })
+            wechat_fixed_command: None,
+})
     });
     assert!(wait_until(Duration::from_secs(1), || {
         fixture.marker_count("call") == 1
@@ -1254,7 +1258,8 @@ fn concurrent_reload_is_busy_while_existing_calls_continue_and_later_reload_wins
         name: "echo".to_string(),
         arguments: json!({"value":"during-reload"}),
         expected_schema: expected_schema.clone(),
-    });
+        wechat_fixed_command: None,
+});
     assert!(
         call_while_reloading.error.is_none(),
         "candidate preparation must not hold the committed-state lock or block the current provider"
