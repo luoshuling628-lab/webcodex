@@ -614,7 +614,23 @@ impl PluginManager {
                 arguments,
                 expected_schema,
                 project_target,
+                wechat_fixed_command,
             } => {
+                // Second independent fail-closed gate, *before* provider
+                // resolution or stdio. Server-only metadata and existing
+                // fixed-tool name are never enough for Windows UI authority.
+                // Leave closed until protected Host receipt and exact Runtime
+                // admission can be verified at this Runner and Native Owner.
+                if (provider_id == "ruoshui-source-acquisition"
+                    && name == "archive_open_wechat_articles")
+                    || wechat_fixed_command.is_some()
+                {
+                    return gateway_error(
+                        PluginDispatchState::NotStarted,
+                        "wechat_fixed_archive_host_attestation_not_admitted",
+                        "Fixed WeChat archive requires a Runner-verified Host receipt; nothing was dispatched",
+                    );
+                }
                 let Some(provider) = self.resolve_provider(&provider_id, &provider_instance_id)
                 else {
                     return stale_provider();
