@@ -225,7 +225,8 @@ fn check_observes_edited_v2_without_replacing_current_v1() {
         name: "echo".to_string(),
         arguments: json!({"value":"still-v1"}),
         expected_schema: v1_schema.clone(),
-    });
+        wechat_fixed_command: None,
+});
     assert!(
         v1_call.error.is_none(),
         "check must not disturb current committed v1"
@@ -254,7 +255,8 @@ fn check_observes_edited_v2_without_replacing_current_v1() {
         name: "echo".to_string(),
         arguments: json!({"value":"stale-v1"}),
         expected_schema: v1_schema,
-    });
+        wechat_fixed_command: None,
+});
     assert_eq!(stale_v1.dispatch_state, PluginDispatchState::NotStarted);
     assert_eq!(
         stale_v1.error.as_ref().unwrap().code,
@@ -556,7 +558,8 @@ fn candidate_gate_serializes_check_and_reload_without_blocking_current_providers
         name: "echo".to_string(),
         arguments: json!({"value":"during-check"}),
         expected_schema: schema.clone(),
-    });
+        wechat_fixed_command: None,
+});
     assert!(current_call.error.is_none());
     assert!(fixture
         .manager
