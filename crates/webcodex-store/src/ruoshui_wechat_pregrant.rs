@@ -227,13 +227,22 @@ impl Database {
                 state,
             });
         }
+        // All fixed archives on one logical Runner share the same Windows UI.
+        // A grant-local lock is insufficient: two independently authorized
+        // accounts/projects could otherwise manipulate the same browser at
+        // the same time. Include revoked/expired historical grants because
+        // an UNKNOWN worker does not disappear when a grant is revoked.
+        // Hold the SQLite IMMEDIATE transaction across this check + INSERT.
         let pending: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM wc_ruoshui_wechat_tasks
-             WHERE grant_id=?1 AND state IN ('RESERVED','DISPATCHED','UNKNOWN')",
+            "SELECT COUNT(*) FROM wc_ruoshui_wechat_tasks t
+             JOIN wc_ruoshui_wechat_grants active_owner ON active_owner.id=?1
+             JOIN wc_ruoshui_wechat_grants existing_owner ON existing_owner.id=t.grant_id
+             WHERE existing_owner.runner=active_owner.runner
+               AND t.state IN ('RESERVED','DISPATCHED','UNKNOWN')",
             [grant],
             |r| r.get(0),
         )?;
-        anyhow::ensure!(pending == 0, "WECHAT_TASK_UNRECONCILED");
+        anyhow::ensure!(pending == 0, "WECHAT_RUNNER_ARCHIVE_UNRECONCILED");
         let task_id = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO wc_ruoshui_wechat_tasks
@@ -473,6 +482,60 @@ mod tests {
             .reserve_ruoshui_wechat_task(&id, &"a".repeat(64), &"c".repeat(64), NOW)
             .is_err());
     }
+    #[test]
+    fn same_runner_other_oauth_grant_cannot_overlap_or_bypass_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = open(&temp);
+        let first_grant = db.enroll_ruoshui_wechat_grant(&spec(), NOW).unwrap();
+        let mut second = spec();
+        second.user = "other-oauth-user".into();
+        second.project = "agent:other-ruoshui-project".into();
+        let second_grant = db.enroll_ruoshui_wechat_grant(&second, NOW).unwrap();
+        let first = db
+            .reserve_ruoshui_wechat_task(
+                &first_grant, &"a".repeat(64), &"b".repeat(64), NOW
+            ).unwrap();
+        let blocked = db.reserve_ruoshui_wechat_task(
+            &second_grant, &"c".repeat(64), &"d".repeat(64), NOW + 1
+        ).unwrap_err();
+        assert!(format!("{blocked:#}").contains("WECHAT_RUNNER_ARCHIVE_UNRECONCILED"));
+        assert!(db.reconcile_ruoshui_wechat_task(
+            &first_grant, &first.task_id, "RESERVED", "UNKNOWN", NOW + 2
+        ).unwrap());
+        // Revoking another user's consent must not erase an UNKNOWN effect.
+        assert!(db.revoke_ruoshui_wechat_grant(
+            &first_grant, "ruoshui-user", "chatgpt-client", NOW + 3
+        ).unwrap());
+        let blocked = db.reserve_ruoshui_wechat_task(
+            &second_grant, &"c".repeat(64), &"d".repeat(64), NOW + 4
+        ).unwrap_err();
+        assert!(format!("{blocked:#}").contains("WECHAT_RUNNER_ARCHIVE_UNRECONCILED"));
+        assert!(db.reconcile_ruoshui_wechat_task(
+            &first_grant, &first.task_id, "UNKNOWN", "COMPLETE", NOW + 5
+        ).unwrap());
+        assert!(db.reserve_ruoshui_wechat_task(
+            &second_grant, &"c".repeat(64), &"d".repeat(64), NOW + 6
+        ).unwrap().new);
+    }
+
+    #[test]
+    fn independent_runner_is_not_blocked_by_another_runners_task() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = open(&temp);
+        let first_grant = db.enroll_ruoshui_wechat_grant(&spec(), NOW).unwrap();
+        let mut independent = spec();
+        independent.user = "different-user".into();
+        independent.project = "agent:independent".into();
+        independent.runner = "independent-runner".into();
+        let independent_grant = db.enroll_ruoshui_wechat_grant(&independent, NOW).unwrap();
+        assert!(db.reserve_ruoshui_wechat_task(
+            &first_grant, &"a".repeat(64), &"b".repeat(64), NOW
+        ).unwrap().new);
+        assert!(db.reserve_ruoshui_wechat_task(
+            &independent_grant, &"c".repeat(64), &"d".repeat(64), NOW + 1
+        ).unwrap().new);
+    }
+
     #[test]
     fn competing_threads_claim_only_one_worker() {
         let temp = tempfile::tempdir().unwrap();
