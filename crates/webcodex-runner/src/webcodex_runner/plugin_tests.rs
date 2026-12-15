@@ -122,7 +122,8 @@ impl Fixture {
             name: "echo".to_string(),
             arguments,
             expected_schema: self.schema.clone().expect("ready fixture schema"),
-        })
+            wechat_fixed_command: None,
+})
     }
 
     fn marker_count(&self, value: &str) -> usize {
@@ -140,6 +141,69 @@ impl Fixture {
             .lines()
             .find_map(|line| line.strip_prefix(prefix)?.parse().ok())
     }
+}
+
+#[test]
+fn fixed_wechat_archive_cannot_dispatch_directly_to_native_provider() {
+    let fixture = Fixture::new("normal", 2);
+    for arguments in [json!({}), json!({"grant_id":"model-controlled"})] {
+        let response = fixture.manager.handle(PluginGatewayRequest::ToolsCall {
+            provider_id: "ruoshui-source-acquisition".into(),
+            provider_instance_id: fixture.provider.provider_instance_id.clone(),
+            name: "archive_open_wechat_articles".into(),
+            arguments,
+            expected_schema: fixture.schema.clone().expect("ready fake catalog"),
+            project_target: None,
+            wechat_fixed_command: None,
+        });
+        assert_eq!(response.dispatch_state, PluginDispatchState::NotStarted);
+        assert!(response.error.is_some(), "no Native dispatch");
+    }
+    // Even the fixed empty-argument request cannot reach a Native worker.
+    let response = fixture.manager.handle(PluginGatewayRequest::ToolsCall {
+        provider_id: "ruoshui-source-acquisition".into(),
+        provider_instance_id: fixture.provider.provider_instance_id.clone(),
+        name: "archive_open_wechat_articles".into(),
+        arguments: json!({}),
+        expected_schema: fixture.schema.clone().unwrap(),
+        project_target: None,
+        wechat_fixed_command: None,
+    });
+    assert_eq!(
+        response.error.expect("fail closed").code,
+        "wechat_fixed_archive_host_attestation_not_admitted"
+    );
+    assert_eq!(fixture.marker_count("call"), 0);
+
+    // Even a correctly shaped, Server-owned internal relay cannot yet
+    // reach the Native Plugin. Runtime + Host receipt are not admitted.
+    let relay = webcodex_core::plugin::WechatFixedCommandRelay {
+        grant_id: format!("wc_rswg_{}", "a".repeat(32)),
+        stable_key: "b".repeat(64),
+        request_fingerprint: "c".repeat(64),
+        project_id: "candidate-project".into(),
+        root_fingerprint: "d".repeat(64),
+        provider_instance_id: fixture.provider.provider_instance_id.clone(),
+    };
+    let response = fixture.manager.handle(PluginGatewayRequest::ToolsCall {
+        provider_id: "ruoshui-source-acquisition".into(),
+        provider_instance_id: fixture.provider.provider_instance_id.clone(),
+        name: "archive_open_wechat_articles".into(),
+        arguments: json!({}),
+        expected_schema: fixture.schema.clone().unwrap(),
+        project_target: Some(webcodex_core::plugin::PluginProjectTarget {
+            project_id: "candidate-project".into(),
+            root_fingerprint: "d".repeat(64),
+        }),
+        wechat_fixed_command: Some(relay),
+    });
+    assert_eq!(response.dispatch_state, PluginDispatchState::NotStarted);
+    assert_eq!(
+        response.error.expect("host receipt missing").code,
+        "wechat_fixed_archive_host_attestation_not_admitted"
+    );
+    assert_eq!(fixture.marker_count("call"), 0);
+    fixture.manager.shutdown();
 }
 
 fn current_providers(manager: &PluginManager) -> Vec<PluginProviderView> {
@@ -274,7 +338,8 @@ fn python_raw_plugin_admission_and_call() {
             arguments,
             expected_schema: tools[0].schema_observation(),
             project_target: None,
-        })
+            wechat_fixed_command: None,
+})
     };
     for text in ["hello", "中文😀\n", &"😀".repeat(4096)] {
         let response = call(json!({"text": text}));
@@ -780,7 +845,8 @@ fn runner_real_process_plugin_shutdown_terminates_process_tree_while_effectful_s
             name: "echo".to_string(),
             arguments,
             expected_schema: schema,
-        });
+            wechat_fixed_command: None,
+});
         let _ = sender.send(response);
     });
 
@@ -926,7 +992,8 @@ fn provider_busy_is_not_started() {
             name: "echo".to_string(),
             arguments: json!({"value":"first"}),
             expected_schema: schema,
-        })
+            wechat_fixed_command: None,
+})
     });
     assert!(wait_until(Duration::from_secs(1), || {
         fixture.marker_count("call") == 1
@@ -1254,7 +1321,8 @@ fn concurrent_reload_is_busy_while_existing_calls_continue_and_later_reload_wins
         name: "echo".to_string(),
         arguments: json!({"value":"during-reload"}),
         expected_schema: expected_schema.clone(),
-    });
+        wechat_fixed_command: None,
+});
     assert!(
         call_while_reloading.error.is_none(),
         "candidate preparation must not hold the committed-state lock or block the current provider"

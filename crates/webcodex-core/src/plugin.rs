@@ -66,7 +66,26 @@ pub enum PluginGatewayRequest {
         expected_schema: PluginSchemaObservation,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_target: Option<PluginProjectTarget>,
+        /// Internal Server-owned metadata; never part of the model-facing
+        /// Native tool JSON schema or its empty business arguments.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wechat_fixed_command: Option<WechatFixedCommandRelay>,
     },
+}
+
+/// Exact narrow Server -> Runner metadata for ONE fixed local action.
+/// Existence does not confer Runtime admission or permission to execute.
+/// The Runner must independently check the target and a protected Host
+/// attestation before it may ever pass anything to the Native Plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WechatFixedCommandRelay {
+    pub grant_id: String,
+    pub stable_key: String,
+    pub request_fingerprint: String,
+    pub project_id: String,
+    pub root_fingerprint: String,
+    pub provider_instance_id: String,
 }
 
 /// Server-authorized exact Project observation. The Runner rechecks its local
@@ -557,7 +576,36 @@ pub fn validate_request(request: &PluginGatewayRequest) -> Result<(), String> {
             arguments,
             expected_schema,
             project_target,
+            wechat_fixed_command,
         } => {
+            if let Some(command) = wechat_fixed_command {
+                // The transport is closed: no model-selected argument or other
+                // Plugin operation may carry a fixed WeChat command.
+                let lower_hex64 = |value: &str| {
+                    value.len() == 64
+                        && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                };
+                let Some(target) = project_target.as_ref() else {
+                    return Err("WeChat relay requires a verified exact Project".to_string());
+                };
+                if provider_id != "ruoshui-source-acquisition"
+                    || name != "archive_open_wechat_articles"
+                    || !arguments.as_object().is_some_and(serde_json::Map::is_empty)
+                    || !command.grant_id.starts_with("wc_rswg_")
+                    || command.grant_id.len() != "wc_rswg_".len() + 32
+                    || !command.grant_id["wc_rswg_".len()..].bytes().all(|b| {
+                        b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+                    })
+                    || !lower_hex64(&command.stable_key)
+                    || !lower_hex64(&command.request_fingerprint)
+                    || command.project_id != target.project_id
+                    || command.root_fingerprint != target.root_fingerprint
+                    || !lower_hex64(&command.root_fingerprint)
+                    || command.provider_instance_id != *provider_instance_id
+                {
+                    return Err("fixed WeChat command relay scope invalid".to_string());
+                }
+            }
             if let Some(target) = project_target {
                 for value in [&target.project_id, &target.root_fingerprint] {
                     if value.trim().is_empty()
@@ -1687,6 +1735,7 @@ mod tests {
                 name: "echo".into(),
                 arguments: json!({}),
                 expected_schema: tool().schema_observation(),
+                wechat_fixed_command: None,
             };
             assert!(validate_request(&request).is_err());
         }
@@ -1710,8 +1759,69 @@ mod tests {
             name: "echo".to_string(),
             arguments: json!([]),
             expected_schema: tool().schema_observation(),
+            wechat_fixed_command: None,
         };
         assert!(validate_request(&request).is_err());
+    }
+
+    #[test]
+    fn exact_wechat_relay_requires_private_scope_and_refuses_retargeting() {
+        let schema = tool().schema_observation();
+        let valid = WechatFixedCommandRelay {
+            grant_id: format!("wc_rswg_{}", "a".repeat(32)),
+            stable_key: "b".repeat(64),
+            request_fingerprint: "c".repeat(64),
+            project_id: "fixed-project".into(),
+            root_fingerprint: "d".repeat(64),
+            provider_instance_id: "fixed-instance".into(),
+        };
+        let build = |provider: &str, name: &str,
+                     arguments: Value, target: Option<PluginProjectTarget>,
+                     metadata: Option<WechatFixedCommandRelay>| PluginGatewayRequest::ToolsCall {
+            provider_id: provider.into(),
+            provider_instance_id: "fixed-instance".into(),
+            name: name.into(),
+            arguments,
+            expected_schema: schema.clone(),
+            project_target: target,
+            wechat_fixed_command: metadata,
+        };
+        let target = Some(PluginProjectTarget {
+            project_id: "fixed-project".into(),
+            root_fingerprint: "d".repeat(64),
+        });
+        assert!(validate_request(&build(
+            "ruoshui-source-acquisition", "archive_open_wechat_articles",
+            json!({}), target.clone(), Some(valid.clone()),
+        )).is_ok());
+        for request in [
+            build("other-provider", "archive_open_wechat_articles",
+                json!({}), target.clone(), Some(valid.clone())),
+            build("ruoshui-source-acquisition", "other-tool",
+                json!({}), target.clone(), Some(valid.clone())),
+            build("ruoshui-source-acquisition", "archive_open_wechat_articles",
+                json!({"command_id":"model"}), target.clone(), Some(valid.clone())),
+            build("ruoshui-source-acquisition", "archive_open_wechat_articles",
+                json!({}), None, Some(valid.clone())),
+            build("ruoshui-source-acquisition", "archive_open_wechat_articles",
+                json!({}), Some(PluginProjectTarget {
+                    project_id: "other-project".into(),
+                    root_fingerprint: "d".repeat(64),
+                }), Some(valid.clone())),
+        ] {
+            assert!(validate_request(&request).is_err());
+        }
+        let mut malformed = valid;
+        malformed.stable_key = "model-uuid".into();
+        assert!(validate_request(&build(
+            "ruoshui-source-acquisition", "archive_open_wechat_articles",
+            json!({}), target.clone(), Some(malformed),
+        )).is_err());
+        let encoded = serde_json::to_value(build(
+            "ruoshui-source-acquisition", "archive_open_wechat_articles",
+            json!({}), target, None,
+        )).unwrap();
+        assert!(encoded.get("wechat_fixed_command").is_none());
     }
 
     #[test]

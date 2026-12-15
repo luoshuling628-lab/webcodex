@@ -31,6 +31,7 @@ use webcodex_tool_contracts::PluginToolAction;
 
 pub(crate) const PLUGIN_TOOL_NAME: &str = "plugin_tool";
 mod project_binding;
+mod ruoshui_wechat_pregrant;
 use project_binding::{invocation_project, resolve_bound_project, BoundPluginProject};
 
 const MAX_PLUGIN_BINDINGS: usize = 512;
@@ -1808,6 +1809,132 @@ pub(crate) async fn read_ruoshui_comment_preview_private(
     Ok(preview)
 }
 
+/// One-time authenticated Console consent. NOT model-facing, not a Runtime
+/// promotion. The normal Plugin call path still requires the independent
+/// scoped admission/replay gate after this enrollment has been recorded.
+pub(crate) async fn enroll_ruoshui_wechat_host_consent(
+    runtime: &ToolRuntime,
+    db: &crate::Database,
+    auth: &AuthContext,
+    project_id: &str,
+    runner_id: &str,
+    valid_days: u32,
+) -> Result<(String, i64), GatewayError> {
+    let (user, oauth) = auth.managed_oauth_window_identity().ok_or_else(|| {
+        GatewayError::local(
+            "WECHAT_CONSENT_MANAGED_OAUTH_REQUIRED",
+            "A managed OAuth account is required",
+        )
+    })?;
+    if !auth.has_scope(SCOPE_PLUGIN_INVOKE)
+        || !auth.has_scope(crate::auth::SCOPE_PROJECT_WRITE)
+        || !(1..=30).contains(&valid_days)
+        || !project_id.starts_with("agent:ruoshui-")
+        || !bounded_runner_id(runner_id)
+    {
+        return Err(GatewayError::local(
+            "WECHAT_CONSENT_SCOPE_DENIED",
+            "Only an exact authorized Ruoshui Project, Runner, and 1-30 days may be granted",
+        ));
+    }
+    let runner = resolve_runner(runtime, runner_id, Some(auth)).await?;
+    let bound = resolve_bound_project(
+        runtime,
+        project_id,
+        &runner.client_id,
+        crate::auth::SCOPE_PROJECT_WRITE,
+        Some(auth),
+    )
+    .await?;
+    if !bound.canonical_id.starts_with("agent:ruoshui-") {
+        return Err(GatewayError::local(
+            "WECHAT_CONSENT_IDENTITY_DENIED",
+            "The independently resolved Project does not belong to the Ruoshui namespace",
+        ));
+    }
+    let (provider, tools) = observe_effective_provider_tools(
+        runtime,
+        &runner,
+        "ruoshui-source-acquisition",
+        Some(auth),
+    )
+    .await?;
+    let tool = tools
+        .iter()
+        .find(|t| t.name == "archive_open_wechat_articles")
+        .ok_or_else(|| {
+            GatewayError::local(
+                "WECHAT_CONSENT_TOOL_UNAVAILABLE",
+                "The exact bounded Native WeChat archive tool is not registered",
+            )
+        })?;
+    let input = tool.input_schema.as_object();
+    let is_empty_object = input.is_some_and(|s| {
+        s.get("type").and_then(Value::as_str) == Some("object")
+            && s.get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| p.is_empty())
+            && s.get("additionalProperties").and_then(Value::as_bool) == Some(false)
+            && s.get("required")
+                .is_none_or(|r| r.as_array().is_some_and(|v| v.is_empty()))
+    });
+    if !is_empty_object {
+        return Err(GatewayError::local(
+            "WECHAT_CONSENT_TOOL_SCHEMA_MISMATCH",
+            "Only the existing zero-argument fixed archive tool is eligible",
+        ));
+    }
+    let now = ruoshui_now_seconds() as i64;
+    let expires_at = now + (valid_days as i64) * 86_400;
+    let scope = webcodex_store::WechatGrantScope {
+        user: user.to_owned(),
+        oauth_client: oauth.to_owned(),
+        project: bound.canonical_id,
+        root_sha256: bound.target.root_fingerprint,
+        runner: runner.client_id,
+        runner_instance: runner.runner_instance_id,
+        provider_instance: provider.provider_instance_id,
+        consent_receipt: format!("host-consent-{}", uuid::Uuid::new_v4().simple()),
+        issued_at: now,
+        expires_at,
+    };
+    let grant_id = db.enroll_ruoshui_wechat_grant(&scope, now).map_err(|_| {
+        GatewayError::local(
+            "WECHAT_CONSENT_STORE_DENIED",
+            "Protected enrollment could not be committed or was already active",
+        )
+    })?;
+    Ok((grant_id, expires_at))
+}
+
+/// Same authenticated OAuth principal can revoke its own grant. The fixed
+/// Plugin tool cannot issue this request through ordinary model arguments.
+pub(crate) fn revoke_ruoshui_wechat_host_consent(
+    db: &crate::Database,
+    auth: &AuthContext,
+    grant_id: &str,
+) -> Result<bool, GatewayError> {
+    let (user, client) = auth.managed_oauth_window_identity().ok_or_else(|| {
+        GatewayError::local(
+            "WECHAT_CONSENT_MANAGED_OAUTH_REQUIRED",
+            "Managed OAuth required",
+        )
+    })?;
+    if !grant_id.starts_with("wc_rswg_") || grant_id.len() != 40 {
+        return Err(GatewayError::local(
+            "WECHAT_CONSENT_ID_INVALID",
+            "Invalid fixed WeChat Host grant ID",
+        ));
+    }
+    db.revoke_ruoshui_wechat_grant(grant_id, user, client, ruoshui_now_seconds() as i64)
+        .map_err(|_| {
+            GatewayError::local(
+                "WECHAT_CONSENT_REVOCATION_FAILED",
+                "Persistent revocation could not be recorded",
+            )
+        })
+}
+
 async fn call_plugin(
     runtime: &ToolRuntime,
     args: PluginToolCall,
@@ -1836,7 +1963,7 @@ async fn call_plugin(
     validate_json_value(&arguments, PLUGIN_MAX_ARGUMENT_BYTES, "tool arguments").map_err(|_| {
         GatewayError::local("invalid_arguments", "tool arguments exceed Plugin bounds")
     })?;
-    let observed = runtime
+    let mut observed = runtime
         .plugin_gateway
         .binding(&binding_id)
         .ok_or_else(describe_required_error)?;
@@ -1873,9 +2000,118 @@ async fn call_plugin(
             ));
         }
         Some(current.target)
+    } else if observed.provider_id == "ruoshui-source-acquisition"
+        && observed.tool_name == "archive_open_wechat_articles"
+    {
+        // Current ChatGPT Plugin surface does not expose the optional Project
+        // selector. Resolve ONLY the single actively enrolled Project from
+        // the original WebCodex Server database, never from tool arguments,
+        // guessed Identity, Browser cwd, or an unverified env switch.
+        let (user, client) = auth
+            .and_then(AuthContext::managed_oauth_window_identity)
+            .ok_or_else(|| {
+                GatewayError::local(
+                    "WECHAT_HOST_OAUTH_REQUIRED",
+                    "An authenticated managed OAuth user is required",
+                )
+            })?;
+        let db = runtime.project_reference_db.as_ref().ok_or_else(|| {
+            GatewayError::local(
+                "WECHAT_HOST_DURABLE_STORE_UNAVAILABLE",
+                "Protected Host enrollment storage is unavailable",
+            )
+        })?;
+        let enrolled = db
+            .lookup_ruoshui_wechat_grant(
+                user,
+                client,
+                &observed.client_id,
+                &observed.runner_instance_id,
+                &observed.provider_instance_id,
+                ruoshui_now_seconds() as i64,
+            )
+            .map_err(|_| {
+                GatewayError::local(
+                    "WECHAT_HOST_ENROLLMENT_READBACK_FAILED",
+                    "Host grant readback failed or matched multiple Projects",
+                )
+            })?
+            .ok_or_else(|| {
+                GatewayError::local(
+                    "WECHAT_HOST_NO_ACTIVE_ENROLLMENT",
+                    "No active, authenticated scoped Ruoshui WeChat Project grant",
+                )
+            })?;
+        let verified_project = resolve_bound_project(
+            runtime,
+            &enrolled.scope.project,
+            &observed.client_id,
+            crate::auth::SCOPE_PROJECT_WRITE,
+            auth,
+        )
+        .await?;
+        if verified_project.target.root_fingerprint != enrolled.scope.root_sha256 {
+            return Err(GatewayError::local(
+                "WECHAT_HOST_PROJECT_ROOT_CHANGED",
+                "Enrolled Project root changed; grant cannot be reused",
+            ));
+        }
+        let exact_target = verified_project.target.clone();
+        observed.project = Some(verified_project);
+        Some(exact_target)
     } else {
         None
     };
+
+    // The source-only WeChat pregrant candidate is enforced at the real
+    // authenticated Server gateway BEFORE any Runner/Native dispatch.
+    // It deliberately refuses execution until protected Host enrollment,
+    // current Runtime admission and stable command dedupe are implemented.
+    // The Console grant is re-read from WebCodex's real Server database for
+    // every scoped call, including bindings that already carried a Project.
+    // This prevents a projectBound describe from bypassing enrollment and
+    // prevents any scope from being inferred from caller-supplied arguments.
+    let wechat_enrollment = if observed.provider_id == "ruoshui-source-acquisition"
+        && observed.tool_name == "archive_open_wechat_articles"
+    {
+        let (user, client) = auth
+            .and_then(AuthContext::managed_oauth_window_identity)
+            .ok_or_else(|| {
+                GatewayError::local(
+                    "WECHAT_HOST_OAUTH_REQUIRED",
+                    "Authenticated managed OAuth is required",
+                )
+            })?;
+        let db = runtime.project_reference_db.as_ref().ok_or_else(|| {
+            GatewayError::local(
+                "WECHAT_HOST_DURABLE_STORE_UNAVAILABLE",
+                "Protected Host enrollment storage is unavailable",
+            )
+        })?;
+        db.lookup_ruoshui_wechat_grant(
+            user,
+            client,
+            &observed.client_id,
+            &observed.runner_instance_id,
+            &observed.provider_instance_id,
+            ruoshui_now_seconds() as i64,
+        )
+        .map_err(|_| {
+            GatewayError::local(
+                "WECHAT_HOST_ENROLLMENT_READBACK_FAILED",
+                "Host grant readback failed or matched multiple Projects",
+            )
+        })?
+    } else {
+        None
+    };
+    ruoshui_wechat_pregrant::require_scoped_host_pregrant(
+        &observed,
+        &binding_id,
+        &arguments,
+        auth,
+        wechat_enrollment.as_ref(),
+    )?;
 
     // A bound Plugin name proves which tool is being invoked, not which
     // ChatGPT Identity or real user turn authorized a generic Feishu write.
@@ -1953,7 +2189,8 @@ async fn call_plugin(
             arguments,
             expected_schema: observed.schema,
             project_target,
-        },
+            wechat_fixed_command: None,
+},
         auth,
     )
     .await

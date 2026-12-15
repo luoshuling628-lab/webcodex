@@ -31,6 +31,9 @@ use webcodex_core::plugin::{
 };
 use webcodex_process::ManagedChild;
 
+#[path = "wechat_archive_fence.rs"]
+mod wechat_archive_fence;
+
 const PLUGIN_READER_QUEUE: usize = 16;
 const PLUGIN_WRITER_QUEUE: usize = 1;
 const PLUGIN_STOP_POLL: Duration = Duration::from_millis(25);
@@ -614,7 +617,22 @@ impl PluginManager {
                 arguments,
                 expected_schema,
                 project_target,
+                wechat_fixed_command,
             } => {
+                // Second independent fail-closed gate, *before* provider
+                // resolution or stdio. Server-only metadata and existing
+                // fixed-tool name are never enough for Windows UI authority.
+                // Leave closed until protected Host receipt and exact Runtime
+                // admission can be verified at this Runner and Native Owner.
+                if wechat_archive_fence::reject_before_native(
+                    &provider_id, &name, wechat_fixed_command.as_ref(),
+                ) {
+                    return gateway_error(
+                        PluginDispatchState::NotStarted,
+                        wechat_archive_fence::BLOCKED_CODE,
+                        wechat_archive_fence::BLOCKED_MESSAGE,
+                    );
+                }
                 let Some(provider) = self.resolve_provider(&provider_id, &provider_instance_id)
                 else {
                     return stale_provider();
